@@ -58,9 +58,7 @@ Choose values with these house heuristics:
 - churn_pct: 8 for a young, SME-weighted, sticky product; lower (3-5) for enterprise books of record.
 - upsell_pct: 15 if seat/tier pricing, lower (3-8) otherwise; cross_sell_pct: 10 for 3+ add-ons or new geographies, 5 for 1-2; price_increase_pct: 3 if incumbent prices rise, else 2.
 - new_client_growth_pct: growth from new clients (used only when no total growth was disclosed).
-- loss_making: true ONLY for young (founded within ~10 years), venture-backed, fast-hiring companies with under ~500 employees. Mature, PE-owned, large (500+ employees) or established companies are NOT loss-making: set false and give ebitda_margin_pct instead.
-- ebitda_margin_pct: used only if NOT loss-making (profitable benchmark 15-40 for mature data/software).
-- personnel_cost_per_head_k: fully loaded annual cost per head in thousands of {currency}, adjusted for country mix.
+- ebitda_margin_pct: profitable-company margin (15-40 for mature data/software). The model overrides it with a headcount cost build for young venture-backed companies.
 - Do not invent figures that contradict the disclosed facts.
 
 Return ONLY JSON:
@@ -72,8 +70,7 @@ Return ONLY JSON:
  "subscription_pct": number, "churn_pct": number,
  "upsell_pct": number, "cross_sell_pct": number, "price_increase_pct": number,
  "new_client_growth_pct": number,
- "loss_making": true/false, "ebitda_margin_pct": number,
- "personnel_cost_per_head_k": number,
+ "ebitda_margin_pct": number,
  "rationale": {{"revenue": "...", "subscription": "...", "retention": "...", "expansion": "...", "ebitda": "..."}},
  "analyst_summary": "3-5 sentences on what the business is, strongest anchors, shakiest estimates",
  "contradictions": ["any conflicts between DB data and the web facts"]

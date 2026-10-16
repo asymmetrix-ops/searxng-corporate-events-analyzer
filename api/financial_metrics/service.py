@@ -10,7 +10,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import statistics
 import traceback
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
@@ -74,20 +77,100 @@ def _extract_json(raw: str) -> Dict[str, Any]:
     return json.loads(m.group(0))
 
 
-def _llm_json(prompt: str, label: str, max_tokens: int = 1800) -> Dict[str, Any]:
+def _llm_json(prompt: str, label: str, max_tokens: int = 1800, temperature: float = 0.0) -> Dict[str, Any]:
     if not _OPENROUTER_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
     resp = post_with_retry(
         _OPENROUTER_URL, label=f"openrouter:{label}",
         headers={"Authorization": f"Bearer {_OPENROUTER_KEY}", "Content-Type": "application/json"},
         json={"model": _MODEL, "messages": [{"role": "user", "content": prompt}],
-              "temperature": 0, "max_tokens": max_tokens, "response_format": {"type": "json_object"}},
+              "temperature": temperature, "max_tokens": max_tokens, "response_format": {"type": "json_object"}},
         timeout=(5, 90),
     )
     if resp.status_code != 200:
         raise RuntimeError(f"OpenRouter {label} failed: HTTP {resp.status_code} {resp.text[:200]}")
     return _extract_json(resp.json()["choices"][0]["message"]["content"] or "")
 
+
+
+# ---------------------------------------------------------------- self-consistency
+_VOTES = int(os.getenv("FINANCIAL_METRICS_VOTES", "3"))
+_VOTE_TEMP = float(os.getenv("FINANCIAL_METRICS_VOTE_TEMP", "0.3"))
+
+
+def _sample(prompt: str, label: str, max_tokens: int) -> List[Dict[str, Any]]:
+    """Run the same prompt _VOTES times in parallel; failed samples are dropped."""
+    if _VOTES <= 1:
+        return [_llm_json(prompt, label, max_tokens)]
+    out: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=_VOTES) as pool:
+        futs = [pool.submit(_llm_json, prompt, label, max_tokens, _VOTE_TEMP) for _ in range(_VOTES)]
+        for f in futs:
+            try:
+                out.append(f.result())
+            except Exception as exc:
+                print(f"[financial_metrics] {label} sample failed: {exc!r}", flush=True)
+    if not out:
+        raise RuntimeError(f"All {_VOTES} {label} samples failed")
+    return out
+
+
+def _mode(vals: List[Any]) -> Any:
+    c = Counter(json.dumps(v, sort_keys=True) for v in vals)
+    best = max(c.values())
+    for v in vals:  # first value among the most common (stable)
+        if c[json.dumps(v, sort_keys=True)] == best:
+            return v
+
+
+def _vote_facts(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Facts are recall-limited (a sample can miss a disclosure), so any sample that FOUND a
+    figure counts; among found values the most common wins, ties to the first."""
+    out: Dict[str, Any] = {}
+    for key in {k for r in runs for k in r}:
+        vals = [r[key] for r in runs if r.get(key) not in (None, "")]
+        if not vals:
+            out[key] = None
+        elif isinstance(vals[0], dict):
+            main = next((f for f in ("value", "value_m", "amount_m") if f in vals[0]), None)
+            if main:
+                pick = _mode([v.get(main) for v in vals])
+                out[key] = next(v for v in vals if v.get(main) == pick)
+            else:
+                out[key] = vals[0]
+        else:
+            out[key] = _mode(vals)
+    return out
+
+
+def _vote_judgment(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key in {k for r in runs for k in r}:
+        vals = [r[key] for r in runs if r.get(key) is not None]
+        if not vals:
+            continue
+        first = vals[0]
+        if isinstance(first, bool):
+            out[key] = sum(1 for v in vals if v) * 2 > len(vals)
+        elif isinstance(first, (int, float)):
+            nums = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            out[key] = statistics.median(nums)
+        elif isinstance(first, list) and all(isinstance(x, (int, float)) for x in first):
+            lists = [v for v in vals if isinstance(v, list) and len(v) == len(first)]
+            out[key] = [statistics.median(float(v[i]) for v in lists) for i in range(len(first))]
+        elif key == "contradictions":
+            seen: List[str] = []
+            for v in vals:
+                for c in (v if isinstance(v, list) else [v]):
+                    if c and c not in seen:
+                        seen.append(c)
+            out[key] = seen
+        elif isinstance(first, str) and key in ("client_profile",):
+            out[key] = _mode(vals)
+        else:
+            out[key] = first
+    out["_votes"] = len(runs)
+    return out
 
 # ---------------------------------------------------------------- lookups
 _currency_cache: Dict[str, int] = {}
@@ -234,25 +317,33 @@ def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, A
     progress("Phase 2: web research…")
     snippets = research.search(name, year)
     progress(f"Phase 2: extracting facts from {len(snippets)} search results…")
-    facts_raw = _llm_json(FACTS_PROMPT.format(
+    facts_prompt = FACTS_PROMPT.format(
         name=name, description=(details.get("description") or "")[:800], year=year,
-        snippets=research.format_snippets(snippets)), "facts", 1500)
+        snippets=research.format_snippets(snippets) + research.growth_hints(snippets))
+    facts_runs = _sample(facts_prompt, "facts", 1500)
+    facts_raw = _vote_facts(facts_runs)
     facts = _clean_facts(facts_raw, year)
+    if facts.get("ltm_growth_multiple") is None:
+        regex_growth = research.find_growth_multiple(snippets)
+        if regex_growth:
+            facts["ltm_growth_multiple"] = regex_growth["value"]
+            facts_raw["ltm_growth_multiple"] = dict(regex_growth, note="regex fallback from search snippets")
 
     db_round = _db_round(events, year)
-    cur = (overrides.get("currency") or facts.get("reporting_currency") or (db_round or {}).get("currency")
+    cur = (overrides.get("currency") or (db_round or {}).get("currency") or facts.get("reporting_currency")
            or (existing or {}).get("rev_currency") or "USD").upper()
     fx = usd_per_unit(cur)
 
     employees_used = overrides.get("employees") or facts.get("employees") or details.get("linkedin_employee")
     clients_used = overrides.get("clients") or facts.get("clients")
     progress("Phase 3: estimating judgment inputs…")
-    judgment = _llm_json(JUDGMENT_PROMPT.format(
+    judgment_prompt = (JUDGMENT_PROMPT.format(
         name=name, country=details.get("country") or "unknown", ownership=details.get("ownership_type") or "unknown",
         founded=details.get("year_founded") or "unknown", description=(details.get("description") or "")[:900],
         currency=cur, year=year, li_emp=details.get("linkedin_employee"), li_growth=details.get("linkedin_growth_1y_pct"),
         employees=employees_used, clients=clients_used, facts=json.dumps(facts_raw), overrides=json.dumps(overrides),
-        events=json.dumps([{k: v for k, v in (db_round or {}).items()}]) if db_round else "none"), "judgment", 1800)
+        events=json.dumps([{k: v for k, v in (db_round or {}).items()}]) if db_round else "none"))
+    judgment = _vote_judgment(_sample(judgment_prompt, "judgment", 1800))
 
     facts_in = dict(facts)
     lr = facts_in.get("latest_round")
@@ -262,7 +353,9 @@ def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, A
     out = calc.compute({
         "currency": cur, "usd_per_unit": fx, "financial_year": year,
         "anchors": {"linkedin_employees": details.get("linkedin_employee"),
-                    "linkedin_growth_1y_pct": _num(details.get("linkedin_growth_1y_pct"))},
+                    "linkedin_growth_1y_pct": _num(details.get("linkedin_growth_1y_pct")),
+                    "year_founded": details.get("year_founded"), "ownership_type": details.get("ownership_type"),
+                    "country": details.get("country")},
         "usd_per_eur": usd_per_unit("EUR"), "overrides": overrides, "facts": facts_in, "judgment": judgment, "db_event_round": db_round,
         "known_total_funding_m": facts.get("total_funding_m"),
     })

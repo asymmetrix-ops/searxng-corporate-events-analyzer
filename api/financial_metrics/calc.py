@@ -28,7 +28,12 @@ PARAMS: Dict[str, Any] = {
     "upsell_tiered_pct": 15.0, "upsell_other_pct": 5.0,
     "cross_sell_pct_by_addons": [(3, 10.0), (1, 5.0), (0, 0.0)],
     "price_rising_pct": 3.0, "price_flat_pct": 2.0,
-    "personnel_cost_per_head_k_default": 80.0,
+    "personnel_cost_per_head_eur_k": 80.0,     # fully loaded, before country factor
+    "country_cost_factor": {"united states": 1.5, "usa": 1.5, "united kingdom": 1.1, "switzerland": 1.4,
+                            "germany": 1.0, "denmark": 1.0, "sweden": 1.0, "norway": 1.1, "france": 0.95,
+                            "netherlands": 1.0, "ireland": 1.1, "singapore": 1.1, "india": 0.4, "poland": 0.5,
+                            "portugal": 0.6, "spain": 0.7, "italy": 0.8},
+    "loss_making_max_employees": 500, "loss_making_max_age_years": 10,
     "other_cost_share": 0.30,                  # of total costs
     "da_pct_of_revenue": 4.0,
     "default_dilution_pct": 22.5,
@@ -52,7 +57,7 @@ def _num(v: Any) -> Optional[float]:
     if v is None or v == "":
         return None
     try:
-        return float(str(v).replace(",", ""))
+        return float(str(v).replace(",", "").strip().rstrip("xX%"))
     except (TypeError, ValueError):
         return None
 
@@ -227,8 +232,13 @@ def compute(inputs: Dict[str, Any]) -> Dict[str, Any]:
         new_client = growth - (nrr - 100.0)
         growth_src, new_src = "found", "derived"
     else:
-        new_client = _num(jd.get("new_client_growth_pct")) or 0.0
-        growth = (nrr - 100.0) + new_client
+        if li_growth is not None:
+            growth = li_growth          # no disclosed growth: headcount growth is the deterministic proxy
+            new_client = growth - (nrr - 100.0)
+            notes.append(f"Revenue growth not disclosed; LinkedIn 1y headcount growth {li_growth:.0f}% used as proxy, new-client growth is the balancing figure.")
+        else:
+            new_client = _num(jd.get("new_client_growth_pct")) or 0.0
+            growth = (nrr - 100.0) + new_client
         growth_src, new_src = "derived", "derived"
 
     # ---- Stage 6: EBITDA / EBIT
@@ -236,20 +246,22 @@ def compute(inputs: Dict[str, Any]) -> Dict[str, Any]:
     ebitda_src = "human" if ebitda_margin is not None else "derived"
     cost_build = None
     if ebitda_margin is None:
-        loss_making = bool(jd.get("loss_making"))
-        if loss_making and emp and emp > 500:
-            loss_making = False
-            notes.append("Model flagged loss-making but headcount > 500; using profitable-company margin instead of the cost build.")
+        age = (inputs.get("financial_year") or 0) - int(_num(anchors.get("year_founded")) or 0)
+        venture = "venture" in str(anchors.get("ownership_type") or "").lower()
+        loss_making = bool(emp and emp <= PARAMS["loss_making_max_employees"] and venture
+                           and 0 < age <= PARAMS["loss_making_max_age_years"])
         if loss_making and emp:
             hc_prior = emp / (1.0 + (li_growth or 0.0) / 100.0)
             avg_hc = (emp + hc_prior) / 2.0
-            per_head_k = _num(jd.get("personnel_cost_per_head_k")) or PARAMS["personnel_cost_per_head_k_default"]
+            eur_to_cur = (inputs.get("usd_per_eur") or FALLBACK_USD_PER_UNIT["EUR"]) / fx
+            factor = PARAMS["country_cost_factor"].get(str(anchors.get("country") or "").strip().lower(), 1.0)
+            per_head_k = PARAMS["personnel_cost_per_head_eur_k"] * factor * eur_to_cur
             personnel = avg_hc * per_head_k / 1000.0
             total_cost = personnel / (1.0 - PARAMS["other_cost_share"])
-            ebitda_margin = (revenue - total_cost) / revenue * 100.0
             cost_build = {"avg_headcount": _r(avg_hc, 1), "personnel_cost_m": _r(personnel), "total_cost_m": _r(total_cost),
-                          "per_head_k": per_head_k, "other_cost_share": PARAMS["other_cost_share"]}
-            basis["ebitda_margin"] = "loss-making cost build: avg headcount × loaded cost, other = 30% of costs"
+                          "per_head_k": _r(per_head_k), "country_factor": factor, "other_cost_share": PARAMS["other_cost_share"]}
+            basis["ebitda_margin"] = "loss-making cost build: avg headcount × EUR 80k × country factor, other = 30% of costs"
+            ebitda_margin = (revenue - total_cost) / revenue * 100.0
         else:
             ebitda_margin = _num(jd.get("ebitda_margin_pct"))
             if ebitda_margin is None:
@@ -277,10 +289,17 @@ def compute(inputs: Dict[str, Any]) -> Dict[str, Any]:
     elif _num(facts.get("ev_m")) is not None:
         known_ev, known_src = _num(facts["ev_m"]), "found"
     rnd = None
-    for cand, s in ((facts.get("latest_round"), "found"), (db_round, "db_anchor")):
+    web_round = facts.get("latest_round")
+    web_has_post = bool(web_round and _num(web_round.get("post_money_m")) is not None)
+    order = ((web_round, "found"), (db_round, "db_anchor")) if web_has_post else ((db_round, "db_anchor"), (web_round, "found"))
+    for cand, s in order:
         if cand and _num(cand.get("amount_m")) is not None and cand.get("_near_fy"):
             rnd = dict(cand, _source=s)
             break
+    if web_round and db_round and _num(web_round.get("amount_m")) and _num(db_round.get("amount_m")):
+        a, b = _num(web_round["amount_m"]), _num(db_round["amount_m"])
+        if abs(a - b) / b > 0.2:
+            notes.append(f"Web round amount {a:.1f}m differs from DB round {b:.1f}m; DB anchor used.")
     if known_ev is not None:
         ev, ev_case, ev_src = known_ev, "B_known_ev", known_src
         ev_detail["note"] = "EV taken as found; multiple back-solved."
