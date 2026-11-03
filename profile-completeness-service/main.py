@@ -24,7 +24,7 @@ SEARCH_ENGINE_URL = os.environ["SEARCH_ENGINE_URL"].rstrip("/")
 SERVICE_EMAIL = os.environ["SERVICE_EMAIL"]
 SERVICE_PASSWORD = os.environ["SERVICE_PASSWORD"]
 
-PROMPT_VERSION = os.getenv("PROMPT_VERSION", "search-engine@v1")
+PROMPT_VERSION = os.getenv("PROMPT_VERSION", "search-engine@v2")
 REJECT_COOLDOWN_DAYS = int(os.getenv("REJECT_COOLDOWN_DAYS", "14"))
 ATTEMPT_MAX_FAILS = int(os.getenv("ATTEMPT_MAX_FAILS", "1"))
 ATTEMPT_COOLDOWN_DAYS = int(os.getenv("ATTEMPT_COOLDOWN_DAYS", "3"))
@@ -262,15 +262,12 @@ def gen_classification(job):
             (data.get("notes") or "")[:200],
         )
 
-    def share(v):
-        return str(int(v)) if isinstance(v, (int, float)) else ""
-
     # Xano's draft table expects the DB column format, not the classifier's.
     # Data collection has no predominance in the classifier output: first
     # (most confident) value is marked Main, the rest Minor; reviewer can edit.
     out = {
         "product_type": [
-            {"Product_Type": p["value"], "pc_of_revenues": share(p.get("revenue_share_pc"))}
+            {"Product_Type": p["value"]}
             for p in pt
         ],
         "revenue_model": [

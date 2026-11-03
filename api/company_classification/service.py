@@ -27,6 +27,9 @@ from .taxonomy import (
 )
 from .xano import get_company_details, search_companies
 
+# v2: Product Type no longer carries revenue_share_pc / a 100% sum check.
+PROMPT_VERSION = "company-classification@v2"
+
 SERPER_KEY = get_serper_api_key()
 
 _SKIP_DOMAINS = (
@@ -156,7 +159,7 @@ You are a research analyst producing draft classification tags for a Data & Anal
 (D&A) company across three fields. You do NOT produce financial metrics.
 
 TAXONOMY (must match exactly — no other values, no spelling/punctuation changes)
-Product Type (one or more; shares should sum to ~100%): {", ".join(PRODUCT_TYPES)}
+Product Type (one or more, up to 3, most relevant first; NO revenue percentages): {", ".join(PRODUCT_TYPES)}
 Data Collection Method (only if Product Type includes "Data"; one or more): {", ".join(DATA_COLLECTION_METHODS)}
 Revenue Model (one or more; at most one is_main = true): {", ".join(REVENUE_MODELS)}
 
@@ -187,7 +190,7 @@ by default, elimination, or "seems most likely". Genuine ambiguity/co-dominance
 means no Main at all.
 
 Product Type:
-P1 Map each reported segment/product line to a type; sum segment revenues for shares.
+P1 Map each reported segment/product line to a type. Do not return revenue splits or percentages.
 P2 Revenue mainly from human services to client spec (annotation, custom research,
    consulting, expert/executive networks, training delivery) -> classify under the
    closest matching named category (Consulting/Training/Expert Networks/Executive
@@ -197,17 +200,16 @@ P3 Pure software/workflow tool test: only select "Software" when the software
    itself is the thing sold (standalone licensed/SaaS product, separate fee line).
    A portal/dashboard/viewer/tracker wrapping a Data/Research subscription is NOT
    Software. Default to NOT selecting Software when evidence is absent.
-P4 No segment split available (typical for private companies) -> estimate shares,
-   note as estimate, confidence=low.
+P4 No segment split available (typical for private companies) -> pick the types the evidence
+   supports; never guess a split. Use confidence=low where evidence is thin.
 P5 "Other" vs "News / Other Media": use "News / Other Media" only when the line's
    core identity is producing/publishing/distributing media/content itself. Use
    "Other" as the catch-all for revenue matching no named category. When unclear,
    "Other" is the safer default.
 P6 Every company here is in the D&A database, so "Data" MUST be included in Product
-   Type for every company, even if only a small share (e.g. 5-15%), with a
-   rationale for what data/analytics/insight product they sell. Never return 100%
-   Software (or any set with no "Data"). If the evidence points to no data
-   product at all, still include "Data" at a small share with confidence=low and
+   Type for every company, with a rationale for what data/analytics/insight product
+   they sell. Never return Software alone (or any set with no "Data"). If the evidence
+   points to no data product at all, still include "Data" with confidence=low and
    add a flag starting "NO_DATA_PRODUCT:" explaining why, so an analyst can review.
 Include only values genuinely material to the business (no fixed count; most
 companies land at 1-3 lines). Leave out anything you'd only be ~5% confident
@@ -257,7 +259,7 @@ Research context:
 Return ONLY valid JSON (no markdown, no extra text) with this exact shape:
 {{
   "product_type": [
-    {{"value": "<taxonomy value>", "revenue_share_pc": <number 0-100>, "confidence": "high|medium|low", "rationale": "<<=15 words, cite rule id>", "source_url": "<url or empty>"}}
+    {{"value": "<taxonomy value>", "confidence": "high|medium|low", "rationale": "<<=15 words, cite rule id>", "source_url": "<url or empty>"}}
   ],
   "revenue_model": [
     {{"value": "<taxonomy value>", "is_main": <true|false>, "confidence": "high|medium|low", "rationale": "<<=15 words, cite rule id>", "source_url": "<url or empty>"}}
@@ -265,7 +267,7 @@ Return ONLY valid JSON (no markdown, no extra text) with this exact shape:
   "data_collection_method": [
     {{"value": "<taxonomy value>", "confidence": "high|medium|low", "rationale": "<<=15 words, cite rule id>", "source_url": "<url or empty>"}}
   ],
-  "flags": ["<CONGLOMERATE|TAXONOMY_GAP|SEGMENT_DATA_ISSUE|NO_DATA_PRODUCT: ...>"],
+  "flags": ["<CONGLOMERATE|TAXONOMY_GAP|NO_DATA_PRODUCT: ...>"],
   "evidence": [{{"field": "Product_Type|Revenue_Model|Data_Collection_Method", "url": "<url>", "figure": "<<=25 words>", "date": "<period>"}}],
   "notes": "<<=2 sentences: key assumption + rule ids that decided borderline values>"
 }}
@@ -330,18 +332,11 @@ def _normalize_product_type(raw_items: list) -> tuple[list, list]:
         kept.append(
             {
                 "value": value,
-                "revenue_share_pc": item.get("revenue_share_pc"),
                 "confidence": confidence,
                 "rationale": str(item.get("rationale") or "")[:200],
                 "source_url": source_url,
             }
         )
-
-    total_share = sum(
-        (i["revenue_share_pc"] or 0) for i in kept if isinstance(i.get("revenue_share_pc"), (int, float))
-    )
-    if kept and not (85 <= total_share <= 115):
-        flags.append(f"SEGMENT_DATA_ISSUE: Product Type shares sum to {total_share}%, not ~100%")
 
     return kept, flags
 
@@ -486,10 +481,7 @@ def classify_company(company_id: int) -> Dict[str, Any]:
     if not has_data:
         flags.insert(0, "NO_DATA_PRODUCT: no 'Data' product type returned — D&A company, manual check required")
     elif data_row and data_row["confidence"] == "low" and not data_row["source_url"]:
-        flags.insert(0, "NO_DATA_PRODUCT: 'Data' share is unsourced/low confidence — verify manually")
-    elif all(p["value"] in ("Data",) or p["value"] == "Software" for p in product_type) and \
-            (data_row or {}).get("revenue_share_pc") is not None and data_row["revenue_share_pc"] < 5:
-        flags.insert(0, "NO_DATA_PRODUCT: 'Data' share under 5% against Software — verify manually")
+        flags.insert(0, "NO_DATA_PRODUCT: 'Data' is unsourced/low confidence — verify manually")
     if missing_keys:
         flags.append(f"MCP_MISSING_FIELDS: {', '.join(missing_keys)}")
     flags = flags[:3]
@@ -505,12 +497,7 @@ def classify_company(company_id: int) -> Dict[str, Any]:
             diff = [{"field": "all", "change": "=", "value": "no changes"}]
 
     main_count = sum(1 for r in revenue_model if r["is_main"])
-    total_share = sum(
-        (p["revenue_share_pc"] or 0) for p in product_type if isinstance(p.get("revenue_share_pc"), (int, float))
-    )
     validation_failures = []
-    if product_type and not (85 <= total_share <= 115):
-        validation_failures.append(f"V1 failed: Product Type shares sum to {total_share}%")
     if main_count > 1:
         validation_failures.append("V2 failed: more than one Revenue Model marked Main")
     if data_collection_method and not has_data:
@@ -540,7 +527,7 @@ def classify_company(company_id: int) -> Dict[str, Any]:
         },
         "new": {
             "Product_Type": [
-                {"value": p["value"], "revenue_share_pc": p["revenue_share_pc"], "confidence": p["confidence"]}
+                {"value": p["value"], "confidence": p["confidence"]}
                 for p in product_type
             ],
             "Revenue_Model": [
@@ -560,6 +547,7 @@ def classify_company(company_id: int) -> Dict[str, Any]:
     return {
         "company_id": company_id,
         "company_name": company_name,
+        "prompt_version": PROMPT_VERSION,
         "mode": mode,
         "db_now": {
             "Product_Type": old_product_type,
