@@ -4863,6 +4863,18 @@ Company description:
         return {"ownership": "", "confidence": "Low", "reasoning": str(e)}
 
 
+def _load_description_template() -> str:
+    """Shared Company Description Writer prompt (single source: description-service/description_style.py)."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "description-service" / "description_style.py"
+    spec = importlib.util.spec_from_file_location("description_style", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.DESCRIPTION_PROMPT_TEMPLATE
+
+
 def generate_description(company_name, text="", company_details=""):
     """
     Generates a professional, neutral, fact-based company profile as a single
@@ -4950,44 +4962,11 @@ def generate_description(company_name, text="", company_details=""):
 
     verified_block = "\n".join(verified_lines)
 
-    prompt = f"""You are a financial analyst writing structured company profiles for a professional M&A intelligence platform.
-
-TASK: Write a company profile for "{company_name}" using ONLY verified facts from the sources below. Do NOT invent data. If information is unavailable, write "not publicly disclosed" inline — do not omit the element entirely.
-
-WRITING RULES:
-- Objective, neutral tone. No marketing language, no superlatives, no adjectives like "leading", "innovative", "cutting-edge", "best", "significant".
-- Specific over vague. "credit bureau data on 240 million US consumers" beats "large database". "KKR acquired the business in March 2021 for $2.2 billion" beats "PE-backed".
-- For mergers/demergers at formation: name both predecessors, give their founding years and the merger/split date.
-- For ownership: state majority shareholders and stake sizes where known. PE history = sponsor name + entry year + amount if known.
-- For financials: always specify the period (TTM, FY2024, etc.). Only reported or confirmed figures — no projections, no estimates, no modelled values.
-- For M&A history: name every transaction with date and value where public. Include strategic rationale only if explicitly stated in a source. Do not repeat ownership information already stated earlier in the profile.
-- For core data/IP assets: call them out explicitly if present — dataset size, uniqueness, collection method.
-- Do NOT mention the company website URL.
-- Do NOT include sector classification, client use cases, or product descriptions — those belong in separate sections.
-
-OUTPUT FORMAT:
-Write a single flowing paragraph of 120–200 words. No section headers, labels, or bullet points.
-Cover these elements in order, woven naturally into prose:
-1. Full legal/common name, public/private status (ticker and exchange if public), HQ city and country, founding year, how it came to exist (organic, spin-off, or merger — if merger: predecessor names, their founding years, merger date)
-2. Ownership — current parent or majority shareholders with stakes if known; PE sponsor history (firm, entry year, amount if known); founder/family control if applicable
-3. CEO and/or Chairman by full name; note any succession in the past 24 months
-4. Business structure — named divisions and what each provides to whom (functional, not revenue-based)
-5. Core proprietary data or IP asset if applicable — name it, its scale, and how it is collected; omit this sentence if no clear data/IP moat exists
-6. Financials — revenue with period; operating income, net income, EV, multiples if known; reported figures only
-7. M&A history — named deals with dates and values where public; rationale only if explicitly sourced; most recent first; skip if already fully covered in ownership sentence
-8. Scale — employee count; number of countries or offices
-
-Use "not publicly disclosed" inline for any unavailable element. Do not pad with sector commentary or use-case descriptions to fill gaps.
-
-REFERENCE STYLE:
-"Olyslager is a private data and analytics company headquartered in Bunschoten-Spakenburg, Netherlands, founded in 1948 as Olyslager Organisation B.V. The company is a subsidiary of Vitec Software Group, which acquired the business from prior PE owner Bencis Capital Partners; transaction date and value are not publicly disclosed. Harald Oosting serves as CEO. The company provides lubricant data software and database services to automotive and industrial lubricant suppliers, maintaining a proprietary database of technical specifications and compatibility data across vehicle makes and models. Revenue reached EUR 12 million in FY2023. Employee count and geographic footprint are not publicly disclosed."
-
-VERIFIED FIELDS (do NOT contradict these):
-{verified_block}
-
-SOURCE MATERIAL:
-{text[:7000]}
-"""
+    prompt = _load_description_template().format(
+        company_name=company_name,
+        verified_block=verified_block,
+        source_material=text[:7000],
+    )
 
     def _clean_description(raw: str) -> str:
         cleaned = raw.strip()
@@ -5019,18 +4998,18 @@ SOURCE MATERIAL:
             ownership_bits = [b for b in [ownership_status, f"known investors include {investors}" if investors else ""] if b]
             ownership = " ".join(ownership_bits) + "."
         else:
-            ownership = "Ownership structure is not publicly disclosed."
+            ownership = ""
 
-        leadership = f"{ceo} serves as CEO." if ceo else "Leadership is not publicly disclosed."
+        leadership = f"{ceo} serves as CEO." if ceo else ""
 
         if primary_focus:
             business = f"The company focuses on {primary_focus}."
         elif primary_sectors:
             business = f"The company operates in {primary_sectors}."
         else:
-            business = "Business structure is not publicly disclosed."
+            business = ""
 
-        core_data = "Core data assets are not publicly disclosed."
+        core_data = ""
 
         financial_bits = []
         if revenues_m:
@@ -5051,13 +5030,13 @@ SOURCE MATERIAL:
         financials = (
             "Financial metrics include " + ", ".join(financial_bits) + "."
             if financial_bits
-            else "Financial metrics are not publicly disclosed."
+            else ""
         )
 
-        ma = "M&A history is not publicly disclosed."
-        scale = "Scale indicators are not publicly disclosed."
+        ma = ""
+        scale = ""
 
-        return " ".join([opening, ownership, leadership, business, core_data, financials, ma, scale]).strip()
+        return " ".join(x for x in [opening, ownership, leadership, business, core_data, financials, ma, scale] if x).strip()
 
     result = openrouter_chat(MODEL_DESCRIPTION, prompt, "Company Profile Writer v3")
     if not result or len(result.strip()) < 60:
