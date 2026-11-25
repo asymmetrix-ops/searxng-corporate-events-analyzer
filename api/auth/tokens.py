@@ -44,24 +44,20 @@ def validate_xano_bearer_token(token: str) -> bool:
     if cached and cached[1] > now:
         return cached[0]
 
+    # Only a 200 from auth/me proves the token is a real user token. (The old extra "probe" path was a public
+    # endpoint that answers 200 to ANY token, which made every bearer string valid. 401/403/404 are all rejections.)
     valid = False
-    probe_paths = (XANO_AUTH_VALIDATE_PATH, XANO_PROBE_PATH)
-    for path in probe_paths:
-        try:
-            resp = requests.get(
-                f"{XANO_BASE_URL}{path}",
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=8,
-            )
-            # 200/403 = token accepted; 401 = rejected
-            if resp.status_code in (200, 403):
-                valid = True
-                break
-            if resp.status_code == 404:
-                valid = True
-                break
-        except requests.RequestException:
-            continue
+    try:
+        resp = requests.get(
+            f"{XANO_BASE_URL}{XANO_AUTH_VALIDATE_PATH}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=8,
+        )
+        valid = resp.status_code == 200
+        if resp.status_code >= 500:
+            return False  # Xano outage: deny, but do not cache the failure
+    except requests.RequestException:
+        return False
 
     _bearer_cache[token] = (valid, now + _CACHE_TTL_SEC)
     return valid

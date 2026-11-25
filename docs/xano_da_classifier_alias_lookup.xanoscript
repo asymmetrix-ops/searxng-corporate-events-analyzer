@@ -1,0 +1,51 @@
+// Paste inside the `if (company_found.id == null)` branch, AFTER the D&A classifier API call.
+// Replaces the existing `var.update $companies_not_in_db` block.
+
+var $alias_match_id {
+  value = null
+}
+
+foreach ($da_classification.body.known_aliases) {
+  each as $alias {
+    conditional {
+      if (`$var.alias_match_id` == null) {
+        db.direct_query {
+          sql = "SELECT id, name FROM x2_45 WHERE name IS NOT NULL AND name != '' AND LOWER(name) ILIKE '%{{ $var.alias }}%' ORDER BY LENGTH(name) ASC LIMIT 1"
+          parser = "template_engine"
+          response_type = "single"
+        } as $alias_found
+
+        conditional {
+          if (`$var.alias_found.id` != null) {
+            var.update $alias_match_id {
+              value = $alias_found.id
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+conditional {
+  if (`$var.alias_match_id` != null) {
+    var.update $companies_to_add {
+      value = $companies_to_add|push:$alias_match_id
+    }
+  }
+
+  else {
+    var.update $companies_not_in_db {
+      value = $companies_not_in_db|push:```
+        {
+          company_name: $var.item
+          website     : $var.da_classification.body.website
+          verdict     : $var.da_classification.body.verdict
+          confidence  : $var.da_classification.body.confidence
+          reasoning   : $var.da_classification.body.reasoning
+          known_aliases: $var.da_classification.body.known_aliases
+        }
+      ```
+    }
+  }
+}

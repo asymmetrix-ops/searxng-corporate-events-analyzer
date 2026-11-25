@@ -7,6 +7,8 @@ from typing import Union
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
+from api.competitors import xano
+
 from . import job_store, service
 from .schemas import GenerateRequest, JobResult, JobStatus
 
@@ -24,6 +26,20 @@ async def info() -> dict:
             "step_3": "GET /api/financial-metrics/jobs/{job_id}/result — the generated JSON",
         },
     }
+
+
+@router.get("/companies/search", response_model=None)
+async def search_companies(q: str = "") -> Union[list, JSONResponse]:
+    """Typeahead for the CMS tab: company name → [{id, name, country, url}]."""
+    q = (q or "").strip()
+    if len(q) < 2:
+        return []
+    try:
+        rows = xano.search_companies(q, per_page=8)
+    except Exception as exc:
+        return JSONResponse({"error": f"Company search failed: {exc}"}, status_code=502)
+    return [{"id": r.get("id"), "name": r.get("name"), "country": r.get("country") or r.get("hq_country"),
+             "url": r.get("url") or r.get("website")} for r in rows if r.get("id") and r.get("name")]
 
 
 @router.post("/generate", response_model=JobStatus, status_code=202)

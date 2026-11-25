@@ -416,7 +416,7 @@ def _assemble(out: Dict[str, Any], base: Dict[str, Any], facts_raw: Dict[str, An
     workflow = "PATCH" if existing else "POST"
     old_vs_new = None
     if existing:
-        old_vs_new = [{"metric": lbl, "old": _num(existing.get(_XANO_OLD_FIELD[k])) if k in _XANO_OLD_FIELD else None,
+        old_vs_new = [{"key": k, "metric": lbl, "old": _num(existing.get(_XANO_OLD_FIELD[k])) if k in _XANO_OLD_FIELD else None,
                        "new": calc._r(m.get(k), 4)} for k, lbl in _METRIC_ORDER if k in _XANO_OLD_FIELD]
 
     xano_fields = {_XANO_FIELD[k]: calc._r(m[k], 4) for k in _XANO_FIELD if m.get(k) is not None}

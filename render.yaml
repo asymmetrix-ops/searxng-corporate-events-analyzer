@@ -9,6 +9,8 @@ services:
         value: 8000
       - key: OPENROUTER_API_KEY
         sync: false
+      - key: SERPER_API_KEY
+        sync: false
       - key: SERPAPI_KEY
         sync: false
 

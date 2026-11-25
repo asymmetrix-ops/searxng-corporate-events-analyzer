@@ -8,8 +8,7 @@ import re
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
-from serpapi import GoogleSearch
-# from google_search_results import GoogleSearch
+from serper_client import get_serper_api_key
 import hashlib
 import ast
 import uuid
@@ -199,7 +198,7 @@ def normalize_corporate_events(raw_text):
 # 🔹 Environment Setup
 # ============================================================
 load_dotenv()
-SERPAPI_KEY = os.getenv("SERPAPI_KEY")
+SERPER_KEY = get_serper_api_key()
 
 # ============================================================
 # 🔹 Streamlit Configuration

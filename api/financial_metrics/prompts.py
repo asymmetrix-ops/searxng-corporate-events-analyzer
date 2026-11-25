@@ -72,7 +72,7 @@ Return ONLY JSON:
  "new_client_growth_pct": number,
  "ebitda_margin_pct": number,
  "rationale": {{"revenue": "...", "subscription": "...", "retention": "...", "expansion": "...", "ebitda": "..."}},
- "analyst_summary": "3-5 sentences on what the business is, strongest anchors, shakiest estimates",
+ "analyst_summary": "3-5 plain-English sentences for a non-technical manager: what the business is, which facts are best supported, which numbers are shakiest. Do NOT quote revenue, EV or valuation figures (the table shows them) and avoid jargon",
  "contradictions": ["any conflicts between DB data and the web facts"]
 }}
 """

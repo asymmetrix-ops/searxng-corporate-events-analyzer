@@ -10,7 +10,7 @@ import re
 from datetime import datetime
 import time
 import json
-from serpapi import GoogleSearch
+from serper_client import get_serpapi_key, serper_search_sync, serper_search_async, serper_images_sync, SERPAPI_MAX_RESULTS
 from searxng_crawler import scrape_website
 from searxng_db import store_subsidiaries
 from bs4 import BeautifulSoup
@@ -19,13 +19,28 @@ from typing import Optional, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
+from llm_profiles import (
+    MODEL_CEO_EXTRACTION,
+    MODEL_CP_ENRICHMENT,
+    MODEL_DESCRIPTION,
+    MODEL_DESCRIPTION_FALLBACK,
+    MODEL_MGMT_FALLBACK,
+    MODEL_OWNERSHIP,
+    MODEL_SUMMARY,
+    MODEL_TOP_MANAGEMENT,
+)
 from searxng_ce_helpers import (
+    backfill_funding_round_investors,
     corporate_events_shard_size,
     format_ce_journal_from_hits,
+    get_canonical_cp_types,
     merge_dedupe_ce_rows,
     normalize_llm_ce_events_to_rows,
     openrouter_extract_ce_events_json,
+    refine_counterparty_types_with_ai,
+    split_roster_snippets,
     title_is_strict_csuite,
+    validate_main_company_presence,
 )
 
 _CE_LLM_SEM_STATE: Dict[str, Any] = {"sem": None, "n": None}
@@ -135,14 +150,11 @@ def fetch_logo_from_google(company_name: str):
     """
     try:
         print(f"🖼️ Searching Google for logo: {company_name}")
-        params = {
-            "q": f"{company_name} official company logo filetype:png OR filetype:svg",
-            "tbm": "isch",
-            "num": 5,
-            "api_key": SERPAPI_KEY,
-        }
-        search = GoogleSearch(params)
-        results = search.get_dict().get("images_results", [])
+        results = serper_images_sync(
+            f"{company_name} official company logo filetype:png OR filetype:svg",
+            SERPAPI_KEY,
+            num_results=5,
+        ).get("images_results", [])
 
         for img in results:
             url = img.get("original") or img.get("thumbnail") or img.get("link")
@@ -189,13 +201,11 @@ def get_google_logo(company_name: str):
     Returns a direct image URL if found, else a safe fallback favicon.
     """
     try:
-        search = GoogleSearch({
-            "q": f"{company_name} company logo site:pngtree.com OR site:seeklogo.com OR site:wikipedia.org OR site:commons.wikimedia.org",
-            "tbm": "isch",
-            "num": 5,
-            "api_key": SERPAPI_KEY,
-        })
-        results = search.get_dict().get("images_results", [])
+        results = serper_images_sync(
+            f"{company_name} company logo site:pngtree.com OR site:seeklogo.com OR site:wikipedia.org OR site:commons.wikimedia.org",
+            SERPAPI_KEY,
+            num_results=5,
+        ).get("images_results", [])
         for img in results:
             url = img.get("original") or img.get("thumbnail") or img.get("link")
             if url and url.startswith("http"):
@@ -224,13 +234,22 @@ if not OPENROUTER_API_KEY:
     raise ValueError("Missing OPENROUTER_API_KEY or OPEN_ROUTER_KEY in environment variables.")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-SERPAPI_KEY = os.getenv("SERPAPI_KEY")
+SERPAPI_KEY = get_serpapi_key()
 print("🔑 Loaded OpenRouter Key:", bool(OPENROUTER_API_KEY))
+print("🔑 Loaded Serper Key:", bool(SERPAPI_KEY))
+
+_OPENROUTER_LAST_ERROR: Optional[str] = None
+
+
+def get_openrouter_last_error() -> Optional[str]:
+    """Human-readable detail from the most recent failed openrouter_chat call."""
+    return _OPENROUTER_LAST_ERROR
+
 
 # ============================================================
 # 🔹 OpenRouter Chat Completion Helper
 # ============================================================
-def openrouter_chat(model, prompt, title):
+def openrouter_chat(model, prompt, title, timeout: int = 20):
     """
     Sends a chat completion request to the OpenRouter API.
 
@@ -242,6 +261,9 @@ def openrouter_chat(model, prompt, title):
     Returns:
         str: The response content from the model, stripped of whitespace, or empty string on error.
     """
+    global _OPENROUTER_LAST_ERROR
+    _OPENROUTER_LAST_ERROR = None
+
     # Set up headers with API key and request metadata
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -251,13 +273,29 @@ def openrouter_chat(model, prompt, title):
     # Prepare request payload with model and prompt
     data = {"model": model, "messages": [{"role": "user", "content": prompt}]}
     try:
-        # Send POST request to OpenRouter API with a 20-second timeout
-        response = requests.post(OPENROUTER_URL, headers=headers, json=data, timeout=20)
+        response = requests.post(OPENROUTER_URL, headers=headers, json=data, timeout=timeout)
         response.raise_for_status()
         # Return the stripped content of the first choice
         return response.json()["choices"][0]["message"]["content"].strip()
+    except requests.HTTPError as e:
+        detail = str(e)
+        try:
+            body = e.response.json() if e.response is not None else {}
+            msg = (body.get("error") or {}).get("message")
+            if msg:
+                detail = msg
+                if e.response is not None and e.response.status_code == 401:
+                    detail = (
+                        f"OpenRouter unauthorized ({msg}). "
+                        "Check OPENROUTER_API_KEY in .env — create a new key at openrouter.ai/keys."
+                    )
+        except Exception:
+            pass
+        _OPENROUTER_LAST_ERROR = detail
+        print(f"⚠️ OpenRouter API error ({title}): {detail}")
+        return ""
     except Exception as e:
-        # Log error and return empty string if the request fails
+        _OPENROUTER_LAST_ERROR = str(e)
         print(f"⚠️ OpenRouter API error ({title}): {e}")
         return ""
 
@@ -280,9 +318,7 @@ def serpapi_search(query, num_results=5):
         return ""
     try:
         # Set up search parameters for SerpAPI
-        params = {"q": query, "hl": "en", "gl": "us", "num": num_results, "api_key": SERPAPI_KEY}
-        search = GoogleSearch(params)
-        results = search.get_dict().get("organic_results", [])
+        results = serper_search_sync(query, SERPAPI_KEY, num_results=num_results).get("organic_results", [])
         # Format results as title: snippet pairs
         return "\n".join([f"{r.get('title', '')}: {r.get('snippet', '')}" for r in results[:num_results]])
     except Exception as e:
@@ -296,45 +332,31 @@ def serpapi_search(query, num_results=5):
 import asyncio
 import aiohttp
 
+_SERPAPI_BATCH_SIZE = int(os.getenv("SERPAPI_BATCH_SIZE", os.getenv("SERPER_BATCH_SIZE", "10")))
+_SERPAPI_BATCH_DELAY = float(os.getenv("SERPAPI_BATCH_DELAY", os.getenv("SERPER_BATCH_DELAY", "0.3")))
+
+
 async def _serpapi_search_async(session: aiohttp.ClientSession, query: str, api_key: str, num_results: int = 10):
-    """
-    Single async SerpAPI search using aiohttp.
-    """
-    try:
-        params = {
-            "q": query,
-            "hl": "en",
-            "gl": "us",
-            "num": num_results,
-            "api_key": api_key,
-            "output": "json"
-        }
-        url = "https://serpapi.com/search"
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                return data.get("organic_results", [])
-    except Exception as e:
-        print(f"⚠️ Async SerpAPI error for query '{query[:50]}...': {e}")
-    return []
+    """Single async Serper search (google.serper.dev)."""
+    return await serper_search_async(session, query, api_key, num_results)
 
 
-async def _run_parallel_searches(queries: list, api_key: str, num_results: int = 10, batch_size: int = 10):
+async def _run_parallel_searches(queries: list, api_key: str, num_results: int = 10, batch_size: int = _SERPAPI_BATCH_SIZE):
     """
     Run multiple SerpAPI queries in parallel batches.
-    
+
     Args:
         queries: List of search query strings
         api_key: SerpAPI key
         num_results: Results per query
-        batch_size: How many queries to run simultaneously (default 10)
-    
+        batch_size: How many queries to run simultaneously (default from SERPAPI_BATCH_SIZE env var)
+
     Returns:
         List of all results (deduplicated by URL)
     """
     all_results = []
     seen_urls = set()
-    
+
     connector = aiohttp.TCPConnector(limit=batch_size, limit_per_host=batch_size)
     async with aiohttp.ClientSession(connector=connector) as session:
         # Process in batches
@@ -342,7 +364,7 @@ async def _run_parallel_searches(queries: list, api_key: str, num_results: int =
             batch = queries[i:i + batch_size]
             tasks = [_serpapi_search_async(session, q, api_key, num_results) for q in batch]
             batch_results = await asyncio.gather(*tasks, return_exceptions=True)
-            
+
             for results in batch_results:
                 if isinstance(results, Exception):
                     continue
@@ -357,11 +379,11 @@ async def _run_parallel_searches(queries: list, api_key: str, num_results: int =
                             # Google organic "date" when present (headline date / freshness hint)
                             "published_date": (r.get("date") or "").strip(),
                         })
-            
+
             # Small delay between batches to avoid rate limits
             if i + batch_size < len(queries):
-                await asyncio.sleep(0.3)
-    
+                await asyncio.sleep(_SERPAPI_BATCH_DELAY)
+
     return all_results
 
 
@@ -401,7 +423,7 @@ def serpapi_parallel_search(queries: list, api_key: str, num_results: int = 10) 
         return []
 
 
-async def _run_parallel_searches_grouped(queries: list, api_key: str, num_results: int = 10, batch_size: int = 10):
+async def _run_parallel_searches_grouped(queries: list, api_key: str, num_results: int = 10, batch_size: int = _SERPAPI_BATCH_SIZE):
     """
     Same scheduling as _run_parallel_searches, but returns **per-query** hit lists (no cross-query URL dedupe).
     Order matches `queries`.
@@ -431,8 +453,9 @@ async def _run_parallel_searches_grouped(queries: list, api_key: str, num_result
                             }
                         )
                 grouped.append((q, hits))
+            # Small delay between batches to avoid rate limits
             if i + batch_size < len(queries):
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(_SERPAPI_BATCH_DELAY)
     return grouped
 
 
@@ -475,53 +498,92 @@ def _sanitized_equity_ticker(ticker: str) -> str:
 
 def lookup_ticker(company_name: str, website_url: str = "") -> str:
     """
-    Find a stock ticker symbol for a company name using SerpAPI.
-    Returns ticker string like "EFX" or "" if not found/not public.
+    Find stock ticker by querying Yahoo Finance search directly.
+    Falls back to Serp snippet extraction if Yahoo search fails.
     """
+    if not company_name:
+        return ""
+
+    clean = company_name.strip()
+    if clean.startswith(("http://", "https://")):
+        from urllib.parse import urlparse
+        clean = urlparse(clean).netloc.replace("www.", "").split(".")[0]
+
+    # ── Step 1: Yahoo Finance search API (no key, fast, accurate) ──────────
+    try:
+        resp = requests.get(
+            "https://query1.finance.yahoo.com/v1/finance/search",
+            params={"q": clean, "quotesCount": 5, "newsCount": 0},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6,
+        )
+        if resp.status_code == 200:
+            clean_lower = clean.lower()
+            name_words = {w for w in clean_lower.split() if len(w) > 2}
+            # Alpha-only form covers domain-derived names like "spglobal" that
+            # don't word-split to match "S&P Global Inc." but DO match when
+            # punctuation is stripped from both sides.
+            clean_alpha = re.sub(r"[^a-z0-9]", "", clean_lower)
+            for q in resp.json().get("quotes", []):
+                if q.get("quoteType") != "EQUITY":
+                    continue
+                short = (q.get("shortname") or "").lower()
+                long_ = (q.get("longname") or "").lower()
+                short_alpha = re.sub(r"[^a-z0-9]", "", short)
+                long_alpha  = re.sub(r"[^a-z0-9]", "", long_)
+                # Strict matching: ALL significant words must appear for short names
+                # (≤2 words).  "Array Labs" must NOT match "Array Technologies" (ARRY)
+                # just because "array" appears in both.  For longer names (3+ words)
+                # allow 65 % coverage to tolerate subsidiary / division name drift.
+                n_words = len(name_words)
+                n_match = sum(1 for w in name_words if w in short or w in long_)
+                if n_words <= 2:
+                    word_match = n_words > 0 and n_match == n_words
+                else:
+                    word_match = n_words > 0 and n_match / n_words >= 0.65
+                alpha_match = len(clean_alpha) >= 4 and (
+                    clean_alpha in short_alpha or clean_alpha in long_alpha
+                )
+                if word_match or alpha_match:
+                    ticker = q.get("symbol", "")
+                    if ticker and _sanitized_equity_ticker(ticker):
+                        print(f"   📈 Found ticker for {company_name}: {ticker} ({q.get('shortname')})")
+                        return ticker
+    except Exception as e:
+        print(f"   ⚠️ Yahoo Finance search failed: {e}")
+
+    # ── Step 2: SerpAPI fallback — extract ticker from Yahoo URL path only ──
+    # Deliberately does NOT parse ticker symbols out of snippet prose to avoid
+    # false matches like reading "REAL" from an unrelated NYSE mention.
     if not SERPAPI_KEY:
         return ""
 
-    clean_name = (company_name or "").strip()
-    if not clean_name:
-        return ""
-
-    # If a URL was passed as company name, extract the bare domain label
-    if clean_name.startswith(("http://", "https://")):
-        from urllib.parse import urlparse as _up
-        _domain = _up(clean_name).netloc.replace("www.", "")
-        clean_name = _domain.split(".")[0]  # "equifax" from "equifax.com"
-
-    queries = [
-        f'"{clean_name}" stock ticker symbol NASDAQ NYSE',
-        f'"{clean_name}" ticker site:finance.yahoo.com',
-    ]
-    if website_url and not website_url.startswith(("http://", "https://")):
-        queries.append(f'"{website_url}" stock ticker')
-
-    results = serpapi_parallel_search(queries, SERPAPI_KEY, num_results=5)
-
-    for r in results:
-        snippet = (r.get("snippet", "") + " " + r.get("title", "")).upper()
-        match = re.search(
-            r'\b(?:NASDAQ|NYSE|LSE|TSX|ASX|FTSE|EURONEXT)[:\s]+([A-Z.\-]{1,8})\b',
-            snippet,
+    try:
+        queries = [
+            f"{clean} yahoo ticker",
+            f'"{clean}" site:finance.yahoo.com/quote',
+        ]
+        if website_url:
+            from urllib.parse import urlparse as _up
+            _domain = _up(website_url).netloc.replace("www.", "")
+            if _domain and _domain not in clean:
+                queries.append(f'"{_domain}" site:finance.yahoo.com/quote')
+        results = serpapi_parallel_search(
+            queries,
+            SERPAPI_KEY,
+            num_results=5,
         )
-        if match:
-            ticker = _sanitized_equity_ticker(match.group(1).strip())
-            if not ticker:
-                continue
-            print(f"   📈 Found ticker for {company_name}: {ticker}")
-            return ticker
-
-        link = r.get("link", "")
-        if "finance.yahoo.com/quote/" in link:
-            m = re.search(r'/quote/([A-Z.\-]{1,8})(?:/|$)', link)
-            if m:
-                ticker = _sanitized_equity_ticker(m.group(1))
-                if not ticker:
-                    continue
-                print(f"   📈 Found ticker from Yahoo URL: {ticker}")
-                return ticker
+        for r in results:
+            link = r.get("link", "")
+            if "finance.yahoo.com/quote/" in link:
+                m = re.search(r'/quote/([A-Z.\-]{1,8})(?:/|$)', link)
+                if m:
+                    ticker = _sanitized_equity_ticker(m.group(1))
+                    if ticker:
+                        print(f"   📈 Found ticker from Yahoo URL: {ticker}")
+                        return ticker
+    except Exception as e:
+        print(f"   ⚠️ Ticker Serp fallback failed: {e}")
 
     return ""
 
@@ -988,23 +1050,19 @@ def search_linkedin_profile_serpapi(name: str, company_name: str, position: str 
     
     for query in search_queries:
         try:
-            params = {"q": query, "num": 5, "api_key": SERPAPI_KEY}
-            search = GoogleSearch(params)
-            result = search.get_dict()
-            
-            # Check for rate limit error
-            if "error" in result:
-                print(f"⚠️ SerpAPI error: {result['error']}")
+            result = serper_search_sync(query, SERPAPI_KEY, num_results=5)
+            if result.get("error"):
+                print(f"⚠️ Serper error: {result['error']}")
                 return ""
-            
+
             results = result.get("organic_results", [])
             for r in results:
                 link = r.get("link", "")
                 if "linkedin.com/in/" in link and "/company/" not in link:
                     return link
-                    
+
         except Exception as e:
-            print(f"⚠️ SerpAPI error: {e}")
+            print(f"⚠️ Serper error: {e}")
             return ""
     
     return ""
@@ -1047,8 +1105,7 @@ def search_company_website(company_name: str) -> str:
 
     def _run_website_query(query):
         try:
-            params = {"q": query, "num": 10, "api_key": SERPAPI_KEY}
-            result = GoogleSearch(params).get_dict()
+            result = serper_search_sync(query, SERPAPI_KEY, num_results=10)
             if "error" in result:
                 return None
             for r in result.get("organic_results", []):
@@ -1151,10 +1208,9 @@ def search_company_linkedin_detailed(company_name: str, website_url: str = "") -
     name_words = set(clean_name_lower.split())
 
     def _run_serpapi_li_query(query):
-        """Run one SerpAPI query, return matching LinkedIn URL or None."""
+        """Run one search query, return matching LinkedIn URL or None."""
         try:
-            params = {"q": query, "num": 10, "api_key": SERPAPI_KEY}
-            result = GoogleSearch(params).get_dict()
+            result = serper_search_sync(query, SERPAPI_KEY, num_results=10)
             if "error" in result:
                 return None, []
             candidates = []
@@ -1337,10 +1393,8 @@ def search_person_linkedin(person_name: str, company_name: str = "", position: s
         # -----------------------------------------------------------------
         for query_idx, query in enumerate(queries[:6]):
             try:
-                params = {"q": query, "num": 10, "api_key": SERPAPI_KEY}
-                search = GoogleSearch(params)
-                result = search.get_dict()
-                
+                result = serper_search_sync(query, SERPAPI_KEY, num_results=10)
+
                 if "error" in result:
                     print(f"   ⚠️ SerpAPI person LinkedIn search error: {result['error']}")
                     continue
@@ -1645,10 +1699,8 @@ def search_person_linkedin_with_location(person_name: str, company_name: str = "
     if serpapi_available:
         for query_idx, query in enumerate(queries[:6]):
             try:
-                params = {"q": query, "num": 10, "api_key": SERPAPI_KEY}
-                search = GoogleSearch(params)
-                api_result = search.get_dict()
-                
+                api_result = serper_search_sync(query, SERPAPI_KEY, num_results=10)
+
                 if "error" in api_result:
                     print(f"   ⚠️ SerpAPI error: {api_result['error']}")
                     continue
@@ -2121,10 +2173,8 @@ def get_raw_serpapi_results_for_person_location(person_name: str, company_name: 
     print(f"🔍 Raw SerpAPI search for location: {query}")
     
     try:
-        params = {"q": query, "num": 10, "api_key": SERPAPI_KEY, "hl": "en", "gl": "us"}
-        search = GoogleSearch(params)
-        result = search.get_dict()
-        
+        result = serper_search_sync(query, SERPAPI_KEY, num_results=10)
+
         if "error" in result:
             print(f"   ⚠️ SerpAPI error: {result['error']}")
             return {"query": query, "organic_results": []}
@@ -2436,7 +2486,7 @@ def get_top_management(company_name, text=""):
         f'{company_name} CEO "chief executive" OR CFO OR CTO',
     ]
     
-    serpapi_key = os.getenv("SERPAPI_KEY")
+    serpapi_key = get_serpapi_key()
     if serpapi_key:
         print(f"   → Running {len(context_queries)} management queries in PARALLEL...")
         mgmt_search_results = serpapi_parallel_search(context_queries, serpapi_key, num_results=10)
@@ -2519,7 +2569,7 @@ Return ONLY valid JSON array (no markdown, no explanation):
 
 JSON:"""
 
-    ai_response = openrouter_chat("perplexity/sonar-pro", prompt, f"TopManagement-{company_name}")
+    ai_response = openrouter_chat(MODEL_TOP_MANAGEMENT, prompt, f"TopManagement-{company_name}")
 
     # Try to extract JSON
     try:
@@ -2552,7 +2602,7 @@ Context: {text[:5000]}
 Return JSON array only:
 [{{"name": "...", "position": "...", "status": "Current", "location": "...", "current_employee_url": "...", "bio": "..."}}]
 """
-        fallback_resp = openrouter_chat("anthropic/claude-3.5-sonnet", fallback_prompt, f"FallbackMgmt-{company_name}")
+        fallback_resp = openrouter_chat(MODEL_MGMT_FALLBACK, fallback_prompt, f"FallbackMgmt-{company_name}")
         try:
             match = re.search(r"\[.*\]", fallback_resp, re.S)
             if match:
@@ -2881,7 +2931,19 @@ batch_event_index MUST match the deal section index (0 .. N-1). Include every de
             announcement_date = ev.get("Announcement Date", "")
             closed_date = ev.get("Closed Date", "")
             counterparties = ev.get("counterparties", [])
-            cp_names = [cp.get("company_name", "") for cp in counterparties if cp.get("company_name")]
+            # Skip investor/VC/fund counterparties — they never appear as named
+            # individuals in deal announcements, so Sonar calls return nothing.
+            # Keep Target, Acquirer, Seller, JV partners, and the main company.
+            _inv_tokens = frozenset({"investor", "venture", "fund", "equity", "capital", "accelerator"})
+            principal_cps = [
+                cp for cp in counterparties
+                if cp.get("company_name")
+                and not any(tok in (cp.get("type") or "").lower() for tok in _inv_tokens)
+            ]
+            # Fall back to all counterparties only if every party is an investor
+            # (unlikely but keeps pure-investor events from being silently dropped).
+            cp_sources = principal_cps if principal_cps else counterparties
+            cp_names = [cp.get("company_name", "") for cp in cp_sources if cp.get("company_name")]
             if not cp_names:
                 continue
             date_context = ""
@@ -2914,7 +2976,7 @@ batch_event_index MUST match the deal section index (0 .. N-1). Include every de
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"},
                 json={
-                    "model": "perplexity/sonar-pro",
+                    "model": MODEL_CP_ENRICHMENT,
                     "messages": [{"role": "user", "content": query}],
                     "temperature": 0.1,
                     "max_tokens": mtok,
@@ -3152,7 +3214,6 @@ def detect_company_type(company_name: str, serpapi_key: str) -> dict:
     Detects if a company is a startup/small company vs established enterprise.
     Returns company type info to guide search strategy.
     """
-    from serpapi import GoogleSearch
     import re
     
     print(f"   🔍 Detecting company type for: {company_name}")
@@ -3296,7 +3357,14 @@ def resolve_company_search_label(name: str) -> str:
         if not netloc:
             return s
         parts = netloc.split(".")
-        label = parts[0] if parts else netloc
+        # Use the registrable label, not the first host part: tw.example.com -> example,
+        # foo.com.tw -> foo (a subdomain/country prefix like "tw" would search the wrong name).
+        if len(parts) >= 3 and parts[-2] in {"com", "co", "org", "net", "gov", "edu", "ac", "or", "ne"}:
+            label = parts[-3]
+        elif len(parts) >= 2:
+            label = parts[-2]
+        else:
+            label = parts[0] if parts else netloc
         label = label.replace("-", " ").strip()
         return label.title() if label else s
     except Exception:
@@ -3320,7 +3388,7 @@ def generate_corporate_events(company_name: str, max_events: int = 20) -> list:
     import os, json, re, time
 
     OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPEN_ROUTER_KEY")
-    SERPAPI_KEY = os.getenv("SERPAPI_KEY")
+    SERPAPI_KEY = get_serpapi_key()
     if not OPENROUTER_KEY or not SERPAPI_KEY:
         print("Missing API keys")
         return []
@@ -3416,17 +3484,26 @@ def generate_corporate_events(company_name: str, max_events: int = 20) -> list:
 
     grouped_for_shards = None
     if use_legacy_ce_llm:
-        search_results = serpapi_parallel_search(queries, SERPAPI_KEY, num_results=15)
+        search_results = serpapi_parallel_search(queries, SERPAPI_KEY, num_results=SERPAPI_MAX_RESULTS)
         elapsed = time.time() - start_time
         print(f"   ✅ Parallel search completed in {elapsed:.1f}s ({len(search_results)} unique results)")
         print(f"   → Collected {len(search_results)} unique search results")
         if not search_results:
             print("❌ No search results found")
             return []
-        results_to_analyze = len(search_results)
-        context = format_ce_journal_from_hits(search_results)
+        # Fix D: Split roster-rich snippets for dedicated extraction
+        roster_hits_v1, regular_hits_v1 = split_roster_snippets(search_results)
+        if roster_hits_v1:
+            print(
+                f"   📋 Fix D: {len(roster_hits_v1)} roster-rich snippet(s) queued for dedicated extraction.",
+                flush=True,
+            )
+        effective_search_v1 = regular_hits_v1 if roster_hits_v1 else search_results
+        results_to_analyze = len(effective_search_v1)
+        context = format_ce_journal_from_hits(effective_search_v1)
     else:
-        grouped_for_shards = serpapi_parallel_search_grouped(queries, SERPAPI_KEY, num_results=15)
+        roster_hits_v1 = []
+        grouped_for_shards = serpapi_parallel_search_grouped(queries, SERPAPI_KEY, num_results=SERPAPI_MAX_RESULTS)
         elapsed = time.time() - start_time
         total_hits = sum(len(h[1]) for h in grouped_for_shards)
         print(f"   ✅ Parallel grouped search completed in {elapsed:.1f}s ({total_hits} hits across {len(queries)} queries)")
@@ -3506,6 +3583,10 @@ COMMON MISSED DEALS - pay special attention to:
 
     def build_ce_prompt(results_to_analyze: int, max_events_return: int, journal_context: str, shard_note: str = "") -> str:
         note_prefix = (shard_note.strip() + "\n\n") if shard_note.strip() else ""
+        _cp_type_lines = "\n".join(
+            f"   - type_id: {tid}, type: \"{label}\""
+            for tid, label in sorted(get_canonical_cp_types().items())
+        )
         return f'''Extract ALL corporate events for "{company_name}" from the {results_to_analyze} search results below.
 
 YOUR GOAL: Find and return up to {max_events_return} UNIQUE corporate events including M&A, funding, grants, accelerators, and partnerships.
@@ -3520,7 +3601,7 @@ EXTRACTION RULES:
 5. If date is unclear, use the article date or "Jan 1, [year]" 
 6. Extract ALL deals - do not filter by size or importance
 
-OUTPUT: Return exactly {max_events_return} events if that many exist in the search results.
+OUTPUT: Return up to {max_events_return} events. Fewer is fine — return [] if no search result describes a deal in which "{company_name}" itself is a party. Never include deals between other companies.
 
 For EACH verified event, extract these EXACT fields:
 
@@ -3552,16 +3633,19 @@ For EACH verified event, extract these EXACT fields:
    - Sale: "{company_name} sold [Asset/Division] to [Buyer]"
    - Keep it concise: 10-20 words maximum
 
-5. **description**: Professional, neutral 2-4 sentence description of the event.
-   Write as a financial analyst explaining the deal to clients:
-   - State what happened (transaction type, parties involved, deal value if known)
-   - Explain the strategic rationale or context (why this deal matters)
-   - Include key terms (cash, stock, financing structure) if mentioned
-   - Use absolute dates where relevant
-   - Be factual and neutral - no speculation
-   - Do NOT use bullet points - write in flowing prose
-   
-   Example: "On February 24, 2025, Kynetec, a global leader in agricultural market research, completed its acquisition of Freshlogic, an Australian food and beverage analytics firm. The transaction, terms undisclosed, expands Kynetec's capabilities in food supply chain intelligence and strengthens its presence in the Asia-Pacific region. The deal was backed by Paine Schwartz Partners, Kynetec's majority shareholder."
+5. **description**: 2-4 sentence factual deal description. No bullet points. No date-led opening.
+   Follow this formula exactly:
+   [Party A — name + one-clause descriptor] + [event verb] + [Party B — name + one-clause descriptor] + [deal value if known] + [what it adds or who funded it, only if explicitly stated in sources].
+   The descriptor does double duty: it identifies the company AND signals why the deal makes strategic sense.
+   - NEVER open with a date ("On March 4…", "In 2021…"). Dates belong in other fields.
+   - NEVER use marketing adjectives: "leading", "innovative", "best", "major", "top-tier".
+   - Deal value: include if disclosed; state "terms undisclosed" if not.
+   - Strategic rationale: include only if explicitly stated in a source; quote it briefly ("to expand into regulatory consulting").
+   - Funding rounds: name each investor and their descriptor; name the round label (Series A, etc.).
+
+   Example (acquisition): "S&P Global, the financial data and ratings group listed on NYSE, acquired IHS Markit, a provider of financial benchmarks and commodity pricing data, in an all-stock transaction valued at $44 billion, combining their respective analytics and indices capabilities."
+   Example (investment): "BP Ventures, the corporate venture arm of BP, and S&P Global, a financial data and analytics company, co-invested $10 million in Xpansiv, a digital platform for trading environmental commodities, as part of Xpansiv's Series A round."
+   Example (divestiture): "Equifax, the US consumer credit bureau, sold its Teletrack division, a subprime consumer lending data unit, to Kount for undisclosed terms, exiting the subprime auto and rent-to-own data segment."
 
 6. **deal_type**: Use EXACTLY one of these (match case exactly):
    - "Acquisition" — company acquired another company
@@ -3628,14 +3712,13 @@ For EACH verified event, extract these EXACT fields:
 
 10. **counterparties**: Array of ALL companies involved in this deal with their ROLES.
    
-   COUNTERPARTY TYPES (use exact type_id):
-   - type_id: 17, type: "Target" — company being acquired/invested in/going public
-   - type_id: 18, type: "Acquirer" — purchasing company in acquisition
-   - type_id: 24, type: "Investor (majority)" — majority stake investor
-   - type_id: 25, type: "Investor (minority)" — minority stake investor  
-   - type_id: 26, type: "Investor (unknown)" — investor with unknown stake size
-   - type_id: 19, type: "Seller" — company selling/divesting its stake
-   - type_id: 20, type: "Joint Venture Partner" — JV partner
+   COUNTERPARTY TYPES (use exact type_id — ONLY these; never Due Diligence / advisor labels):
+{_cp_type_lines}
+   
+   ⚠️ Funding rounds (Seed/Series A/B/C): the company raising = Target (17).
+   VCs, corporate venture arms (e.g. BP Ventures), and strategic corporates investing =
+   Investor (25 or 26). NEVER put investors in counterparties with Due Diligence,
+   Commercial Due Diligence, Financial Advisor, or consulting types — those go in advisors[] only.
    
    For EACH counterparty include:
    - company_name: Exact company name as it appears in sources (REQUIRED)
@@ -3680,12 +3763,28 @@ For EACH verified event, extract these EXACT fields:
 
 COUNTERPARTY EXTRACTION RULES:
 ✓ EVERY deal has at least 2 counterparties (e.g., Acquirer + Target)
-✓ The company "{company_name}" should appear as a counterparty in each event
+✓ The company "{company_name}" MUST be a counterparty in each event; skip any deal where it is not a party
 ✓ For acquisitions: identify both Acquirer (18) and Target (17)
 ✓ For divestitures: identify Seller (19) and Acquirer/Buyer (18)
 ✓ For investments: identify Investor (24/25/26) and Target (17)
 ✓ For mergers: both companies can be Target (17) if merger of equals, or one Acquirer + one Target
 ✓ For IPOs: company going public is Target (17)
+
+COUNTERPARTY COMPLETENESS — CRITICAL (Fix C):
+✓ Extract EVERY company mentioned in ANY investor, buyer, seller, or partner capacity —
+  even if mentioned only once, in a subordinate clause, or as a minor participant.
+✓ Phrases that signal additional parties — do NOT skip these:
+  "alongside", "participated", "also invested", "joined by", "co-led by",
+  "with participation from", "including", "a consortium of", "other investors include",
+  "as well as", "together with", "in addition to".
+✓ Do NOT omit any named party. Never pad the list with deals that do not involve "{company_name}".
+
+FUNDING ROUND INVESTOR COMPLETENESS:
+✓ For funding rounds (Seed/Series A/B/C/D/etc): list EVERY named investor as a separate counterparty.
+✓ The lead investor (type_id: 25 Investor minority, or 24 if majority stake) AND all co-investors (26 Investor unknown) must each be a separate counterparty entry.
+✓ Do NOT collapse multiple investors into one counterparty entry. One row per investor.
+✓ If the snippet says "led by [A] with participation from [B] and [C]" → 3 separate investor counterparties.
+✓ Corporate venture arms count as investors (e.g. "BP Ventures" → Investor, not advisor).
 
 CRITICAL EXTRACTION RULES:
 ✓ Extract ALL acquisitions - large deals, small bolt-on acquisitions, and regional purchases
@@ -3712,7 +3811,7 @@ Return ONLY valid JSON array (no markdown, no explanation):
     "announcement_date": "Nov 30, 2020",
     "closed_date": "",
     "event_short": "S&P Global and IHS Markit announced definitive all-stock merger",
-    "description": "On November 30, 2020, S&P Global Inc. announced a definitive agreement to acquire IHS Markit Ltd. in an all-stock transaction valued at approximately $44 billion. The combination creates a leading provider of data, analytics and workflow solutions across capital, commodity and automotive markets. The deal is expected to generate approximately $480 million in annual cost synergies and is subject to regulatory approvals.",
+    "description": "S&P Global, the financial data and ratings group listed on NYSE, announced a definitive agreement to acquire IHS Markit, a provider of financial benchmarks, commodity pricing data, and financial information services, in an all-stock transaction valued at approximately $44 billion, combining their respective analytics, indices, and data capabilities.",
     "deal_type": "Acquisition",
     "deal_status": "In Exclusivity",
     "value_usd": "$44,000,000,000 (enterprise value)",
@@ -3733,7 +3832,7 @@ Return ONLY valid JSON array (no markdown, no explanation):
     "announcement_date": "Nov 30, 2020",
     "closed_date": "Feb 28, 2022",
     "event_short": "S&P Global completed merger with IHS Markit",
-    "description": "On February 28, 2022, S&P Global completed its acquisition of IHS Markit following receipt of all required regulatory approvals. The transaction, first announced in November 2020, was valued at $44 billion in an all-stock deal. The combined entity becomes a leading provider of credit ratings, benchmarks, analytics, and data solutions serving global capital and commodity markets.",
+    "description": "S&P Global, the financial data and ratings group listed on NYSE, completed its acquisition of IHS Markit, a provider of financial benchmarks and commodity pricing data, in an all-stock transaction valued at $44 billion, following receipt of all required regulatory approvals.",
     "deal_type": "Closing",
     "deal_status": "Completed",
     "value_usd": "$44,000,000,000 (enterprise value)",
@@ -3748,7 +3847,7 @@ Return ONLY valid JSON array (no markdown, no explanation):
     "announcement_date": "Jan 15, 2021",
     "closed_date": "Jan 15, 2021",
     "event_short": "S&P Global acquired Visible Alpha",
-    "description": "S&P Global acquired Visible Alpha, a financial technology company specializing in consensus estimate data and company-level research analytics. The acquisition strengthens S&P Global's Market Intelligence division by adding granular financial model data sourced from over 170 contributing investment research firms. Terms of the transaction were not disclosed.",
+    "description": "S&P Global, the financial data and ratings group listed on NYSE, acquired Visible Alpha, a provider of consensus estimate data and granular financial model analytics sourced from over 170 investment research firms, for undisclosed terms, to augment its Market Intelligence division with company-level research analytics.",
     "deal_type": "Acquisition",
     "deal_status": "Completed",
     "value_usd": "Undisclosed",
@@ -3777,6 +3876,23 @@ JSON:'''
                 prompt, OPENROUTER_KEY, max_tokens=32000, timeout=180, max_retries=2
             )
             result = normalize_llm_ce_events_to_rows(events, company_name, max_events)
+
+            # Fix D: dedicated extraction for roster-rich snippets (v1 path)
+            if roster_hits_v1:
+                roster_journal_v1 = format_ce_journal_from_hits(roster_hits_v1)
+                roster_prompt_v1 = build_ce_prompt(
+                    len(roster_hits_v1), max_events, roster_journal_v1,
+                    shard_note="ROSTER PASS: These snippets contain explicit investor/counterparty lists. "
+                               "Extract EVERY named investor or counterparty — do NOT miss any.",
+                )
+                roster_raw_v1 = openrouter_extract_ce_events_json(
+                    roster_prompt_v1, OPENROUTER_KEY, max_tokens=16000, timeout=120, max_retries=1
+                )
+                roster_rows_v1 = normalize_llm_ce_events_to_rows(roster_raw_v1, company_name, max_events)
+                if roster_rows_v1:
+                    result = merge_dedupe_ce_rows(result + roster_rows_v1, max_events, company_name=company_name)
+                    print(f"   ✅ Roster pass merged; total events: {len(result)}", flush=True)
+
         else:
             shards = []
             for grp_i in range(0, len(grouped_for_shards), shard_sz):
@@ -3863,6 +3979,13 @@ JSON:'''
 
         print(f"SUCCESS: {len(result)} corporate events loaded for {company_name}")
 
+        result = refine_counterparty_types_with_ai(result, company_name, OPENROUTER_KEY)
+
+        result = backfill_funding_round_investors(result, company_name, OPENROUTER_KEY, SERPAPI_KEY)
+
+        # Fix F: Self-presence validation
+        result = validate_main_company_presence(result, company_name)
+
         # SECOND PASS: Enrich counterparties with individuals using Perplexity
         print(f"   → Enriching counterparties with individuals...", flush=True)
         result = enrich_counterparties_with_individuals(result, company_name)
@@ -3948,9 +4071,9 @@ Text:
 """
 
     ai_ceo = openrouter_chat(
-        "perplexity/sonar-pro",
+        MODEL_CEO_EXTRACTION,
         prompt,
-        f"CEO-Extractor-{company_name}"
+        f"CEO-Extractor-{company_name}",
     )
 
     if not ai_ceo:
@@ -4035,7 +4158,7 @@ Text:
 {results_text[:6000]}
 """
 
-    sonar_reply = openrouter_chat("perplexity/sonar-pro", sonar_prompt, f"CEO-Validate-{company_name}")
+    sonar_reply = openrouter_chat(MODEL_CEO_EXTRACTION, sonar_prompt, f"CEO-Validate-{company_name}")
 
     if sonar_reply and "NONE" not in sonar_reply.upper():
         # Extract name from Sonar reply
@@ -4113,7 +4236,7 @@ def generate_summary(company_name, text="", yahoo_data=None):
         ]
         search_queries = [q for q in search_queries if q]  # Filter empty queries
         
-        serpapi_key = os.environ.get("SERPAPI_KEY", "")
+        serpapi_key = get_serpapi_key()
         if serpapi_key and search_queries:
             print(f"   → Running {len(search_queries)} summary queries in PARALLEL...")
             parallel_results = serpapi_parallel_search(search_queries, serpapi_key, num_results=5)
@@ -4195,44 +4318,75 @@ def generate_summary(company_name, text="", yahoo_data=None):
             f'site:{domain_for_search} news announcements',
         ]
         
-        serpapi_key = os.environ.get("SERPAPI_KEY", "")
+        serpapi_key = get_serpapi_key()
         if serpapi_key:
             print(f"   → Running {len(press_search_queries)} press page queries in PARALLEL...")
             press_results = serpapi_parallel_search(press_search_queries, serpapi_key, num_results=5)
 
-            def _is_press_section(url: str) -> bool:
-                """Accept only section-level press/news pages, not individual articles."""
+            # Known path segments that indicate a press-release section or index page.
+            _PRESS_SECTION_KW = frozenset({
+                "news", "press", "newsroom", "press-releases", "press-room",
+                "pressroom", "media", "media-center", "announcements", "updates",
+                "articles", "blog", "insights", "in-the-news", "coverage",
+                "category", "news-archive", "press-release-details",
+                "press-center", "news-center",
+            })
+            # Path segments that mark an individual article (date slug, long title, etc.)
+            _ARTICLE_MARKERS_RE = re.compile(
+                r'(\d{4}[-/]\d{2}[-/]\d{2}|\d{4}[-/]\d{2}/[^/]{5,}|[a-z0-9\-]{60,})',
+                re.IGNORECASE,
+            )
+
+            def _best_press_url(url: str):
+                """
+                Return the deepest section-level ancestor of a press URL, or None.
+
+                Accepts both clean section pages (/newsroom/press-releases/) AND
+                individual press release URLs that contain a recognisable section
+                segment (e.g. /news-archive/press-release-details/2025/article-slug).
+                In the latter case the URL is trimmed back to the section segment so
+                the caller can scrape the index page, not a single article.
+                """
                 if not url:
-                    return False
+                    return None
                 try:
-                    from urllib.parse import urlparse as _up
-                    path = _up(url).path.rstrip("/").lower()
+                    from urllib.parse import urlparse as _up, urlunparse as _uu
+                    parsed = _up(url)
+                    path = parsed.path.rstrip("/").lower()
                     segs = [s for s in path.split("/") if s]
-                    SECTION_KW = {"news", "press", "newsroom", "press-releases", "press-room",
-                                  "media", "media-center", "announcements", "updates", "articles",
-                                  "blog", "insights", "in-the-news", "coverage", "category"}
-                    if not any(kw in path for kw in SECTION_KW):
-                        return False
-                    if len(segs) > 4:
-                        return False
-                    last = segs[-1] if segs else ""
-                    if len(last) > 60:
-                        return False
-                    if re.search(r'\d{4}[-/]\d{2}', last):
-                        return False
-                    return True
+                    if not any(kw in path for kw in _PRESS_SECTION_KW):
+                        return None
+                    # Find the deepest segment that matches a section keyword
+                    best_depth = -1
+                    for i, seg in enumerate(segs):
+                        if any(kw in seg for kw in _PRESS_SECTION_KW):
+                            best_depth = i
+                    if best_depth < 0:
+                        return None
+                    # Rebuild URL up to (and including) that section segment
+                    trimmed_path = "/" + "/".join(segs[: best_depth + 1]) + "/"
+                    clean = _uu((parsed.scheme, parsed.netloc, trimmed_path, "", "", ""))
+                    return clean
                 except Exception:
-                    return False
+                    return None
 
             for result in press_results:
                 link = result.get("link", "")
-                if link and _is_press_section(link):
-                    if check_url_exists(link):
-                        press_page_url = link
-                        print(f"   ✅ Found press page via search: {press_page_url}")
+                if not link:
+                    continue
+                candidate = _best_press_url(link)
+                if candidate:
+                    if check_url_exists(candidate):
+                        press_page_url = candidate
+                        if candidate != link:
+                            print(f"   ✅ Found press page (trimmed from article URL): {press_page_url}")
+                        else:
+                            print(f"   ✅ Found press page via search: {press_page_url}")
                         break
-                elif link:
-                    print(f"   ⚠️ Skipped press URL (looks like article): {link}")
+                    else:
+                        print(f"   ⚠️ Press candidate not reachable: {candidate}")
+                else:
+                    print(f"   ⚠️ Skipped non-press URL: {link}")
     
     if press_page_url:
         print(f"   📰 Press page URL: {press_page_url}")
@@ -4245,7 +4399,7 @@ def generate_summary(company_name, text="", yahoo_data=None):
         f'"{search_name}" investors OR "backed by" OR "portfolio of"',
         f'"{search_name}" site:pitchbook.com OR site:crunchbase.com',
     ]
-    serpapi_key = os.environ.get("SERPAPI_KEY", "")
+    serpapi_key = get_serpapi_key()
     if serpapi_key and financial_queries:
         try:
             print(f"   → Running {len(financial_queries)} financial context queries in PARALLEL...")
@@ -4435,9 +4589,9 @@ Source text for reference:
 """
     # Use Perplexity for better web-connected results
     summary = openrouter_chat(
-        "perplexity/sonar-pro",
+        MODEL_SUMMARY,
         prompt,
-        f"Company Info - {search_name}"
+        f"Company Info - {search_name}",
     )
 
     if not summary:
@@ -4673,7 +4827,7 @@ Company description:
 {description[:3000]}"""
 
     try:
-        raw = openrouter_chat("openai/gpt-4o-mini", prompt, "Ownership Detector")
+        raw = openrouter_chat(MODEL_OWNERSHIP, prompt, "Ownership Detector")
         if not raw:
             return {"ownership": "", "confidence": "Low", "reasoning": "LLM returned empty"}
 
@@ -4711,151 +4865,210 @@ Company description:
 
 def generate_description(company_name, text="", company_details=""):
     """
-    Generates a professional, neutral, fact-based company profile in a consistent, useful format.
+    Generates a professional, neutral, fact-based company profile as a single
+    flowing paragraph (120–200 words) covering identity, ownership, leadership,
+    business structure, core data assets, financials, M&A history, and scale.
 
     Args:
         company_name (str): The name of the company.
-        text (str): Optional source text to extract description from.
-        company_details (str): Optional verified company details to include in context.
+        text (str): Source text (Wikipedia + SerpAPI snippets + Yahoo Finance block).
+        company_details (str): Verified structured markdown from generate_summary().
 
     Returns:
-        str: A consistent multi-line company profile, or an error message if generation fails.
+        str: A single-paragraph company profile, or a structured fallback paragraph.
     """
-    # Use provided text or fetch from Wikipedia
     if not text.strip():
         text = get_wikipedia_summary(company_name)
+
     parsed = _parse_company_details_markdown(company_details or "")
-    year_founded = parsed.get("year founded", "")
-    headquarters = parsed.get("headquarters", "")
-    ownership_status = parsed.get("ownership status", "")
-    ceo = parsed.get("ceo", "")
-    primary_business_focus = parsed.get("primary business focus", "")
-    # NOTE: Sectors are intentionally not emitted in the final description output.
-    # We still parse them above in case other parts of the pipeline need them later.
-    primary_sectors = parsed.get("primary sectors", "")
-    secondary_sectors = parsed.get("secondary sectors", "")
 
-    # Combine verified details and source text for context
-    combined_context = f"""
-Verified Company Information:
-{company_details if company_details else ''}
+    # Pull every structured field from the summary for explicit injection
+    def _f(key):
+        v = parsed.get(key, "")
+        return v if v and v.strip().lower() not in ("unknown", "n/a", "none", "") else ""
 
-Additional Context:
-{text[:6000]}
+    year_founded       = _f("year founded")
+    headquarters       = _f("headquarters")
+    ownership_status   = _f("ownership status")
+    ceo                = _f("ceo")
+    former_name        = _f("former name")
+    primary_focus      = _f("primary business focus")
+    primary_sectors    = _f("primary sectors")
+    investors          = _f("investors")
+    ticker             = _f("ticker") or _f("exchange")
+    last_inv_amount    = _f("last investment amount")
+    last_inv_currency  = _f("last investment currency")
+    last_inv_date      = _f("last investment date")
+    revenues_m         = _f("revenues")
+    revenues_currency  = _f("revenues currency")
+    revenues_year      = _f("revenues year")
+    ev_m               = _f("enterprise value")
+    ev_currency        = _f("enterprise value currency")
+    ev_year            = _f("enterprise value year")
+    ebitda_m           = _f("ebitda")
+    ebitda_currency    = _f("ebitda currency")
+    ebitda_year        = _f("ebitda year")
+
+    # Build explicit verified-fields block so the model doesn't have to parse markdown
+    verified_lines = [f"Company: {company_name}"]
+    if former_name:
+        verified_lines.append(f"Former name: {former_name}")
+    if year_founded:
+        verified_lines.append(f"Founded: {year_founded}")
+    if headquarters:
+        verified_lines.append(f"Headquarters: {headquarters}")
+    if ownership_status:
+        verified_lines.append(f"Ownership: {ownership_status}")
+    if ticker:
+        verified_lines.append(f"Ticker / exchange: {ticker}")
+    if ceo:
+        verified_lines.append(f"CEO: {ceo}")
+    if primary_focus:
+        verified_lines.append(f"Primary business focus: {primary_focus}")
+    if primary_sectors:
+        verified_lines.append(f"Sectors: {primary_sectors}")
+    if investors:
+        verified_lines.append(f"Known investors: {investors}")
+    if last_inv_amount and last_inv_date:
+        amt_str = f"{last_inv_currency} {last_inv_amount}M" if last_inv_currency else f"{last_inv_amount}M"
+        verified_lines.append(f"Last funding: {amt_str} ({last_inv_date})")
+    if revenues_m:
+        rev_str = f"{revenues_currency} {revenues_m}M" if revenues_currency else f"{revenues_m}M"
+        if revenues_year:
+            rev_str += f" (FY{revenues_year})"
+        verified_lines.append(f"Revenue: {rev_str}")
+    if ev_m:
+        ev_str = f"{ev_currency} {ev_m}M" if ev_currency else f"{ev_m}M"
+        if ev_year:
+            ev_str += f" ({ev_year})"
+        verified_lines.append(f"Enterprise value: {ev_str}")
+    if ebitda_m:
+        ebitda_str = f"{ebitda_currency} {ebitda_m}M" if ebitda_currency else f"{ebitda_m}M"
+        if ebitda_year:
+            ebitda_str += f" ({ebitda_year})"
+        verified_lines.append(f"EBITDA: {ebitda_str}")
+
+    verified_block = "\n".join(verified_lines)
+
+    prompt = f"""You are a financial analyst writing structured company profiles for a professional M&A intelligence platform.
+
+TASK: Write a company profile for "{company_name}" using ONLY verified facts from the sources below. Do NOT invent data. If information is unavailable, write "not publicly disclosed" inline — do not omit the element entirely.
+
+WRITING RULES:
+- Objective, neutral tone. No marketing language, no superlatives, no adjectives like "leading", "innovative", "cutting-edge", "best", "significant".
+- Specific over vague. "credit bureau data on 240 million US consumers" beats "large database". "KKR acquired the business in March 2021 for $2.2 billion" beats "PE-backed".
+- For mergers/demergers at formation: name both predecessors, give their founding years and the merger/split date.
+- For ownership: state majority shareholders and stake sizes where known. PE history = sponsor name + entry year + amount if known.
+- For financials: always specify the period (TTM, FY2024, etc.). Only reported or confirmed figures — no projections, no estimates, no modelled values.
+- For M&A history: name every transaction with date and value where public. Include strategic rationale only if explicitly stated in a source. Do not repeat ownership information already stated earlier in the profile.
+- For core data/IP assets: call them out explicitly if present — dataset size, uniqueness, collection method.
+- Do NOT mention the company website URL.
+- Do NOT include sector classification, client use cases, or product descriptions — those belong in separate sections.
+
+OUTPUT FORMAT:
+Write a single flowing paragraph of 120–200 words. No section headers, labels, or bullet points.
+Cover these elements in order, woven naturally into prose:
+1. Full legal/common name, public/private status (ticker and exchange if public), HQ city and country, founding year, how it came to exist (organic, spin-off, or merger — if merger: predecessor names, their founding years, merger date)
+2. Ownership — current parent or majority shareholders with stakes if known; PE sponsor history (firm, entry year, amount if known); founder/family control if applicable
+3. CEO and/or Chairman by full name; note any succession in the past 24 months
+4. Business structure — named divisions and what each provides to whom (functional, not revenue-based)
+5. Core proprietary data or IP asset if applicable — name it, its scale, and how it is collected; omit this sentence if no clear data/IP moat exists
+6. Financials — revenue with period; operating income, net income, EV, multiples if known; reported figures only
+7. M&A history — named deals with dates and values where public; rationale only if explicitly sourced; most recent first; skip if already fully covered in ownership sentence
+8. Scale — employee count; number of countries or offices
+
+Use "not publicly disclosed" inline for any unavailable element. Do not pad with sector commentary or use-case descriptions to fill gaps.
+
+REFERENCE STYLE:
+"Olyslager is a private data and analytics company headquartered in Bunschoten-Spakenburg, Netherlands, founded in 1948 as Olyslager Organisation B.V. The company is a subsidiary of Vitec Software Group, which acquired the business from prior PE owner Bencis Capital Partners; transaction date and value are not publicly disclosed. Harald Oosting serves as CEO. The company provides lubricant data software and database services to automotive and industrial lubricant suppliers, maintaining a proprietary database of technical specifications and compatibility data across vehicle makes and models. Revenue reached EUR 12 million in FY2023. Employee count and geographic footprint are not publicly disclosed."
+
+VERIFIED FIELDS (do NOT contradict these):
+{verified_block}
+
+SOURCE MATERIAL:
+{text[:7000]}
 """
-    prompt = f"""You are Company Profile Writer v2. You produce professional, neutral, fact-based company profiles that are highly useful for analysts.
 
-RULES:
-- Write in an objective tone, avoiding marketing language, flowery adjectives, or adverbs.
-- NEVER use generic non-factual words: 'significant', 'important', 'best', 'leading', 'cutting-edge', 'innovative'.
-- Provide SPECIFIC factual details where available (e.g., funding rounds and investors: names, amounts, rounds).
-- Do NOT invent data. If a field is unknown, write "Unknown" (or "None" where appropriate).
-- Do NOT include promotional sentences like "More information can be found on their website".
-- Do NOT mention the company website URL in the description.
-- Prefer concrete nouns over vague claims (e.g., "credit bureau data", "shipping telemetry", "hospital EHR analytics").
+    def _clean_description(raw: str) -> str:
+        cleaned = raw.strip()
+        cleaned = re.sub(
+            r'\s*(For more information|More information|Visit|Learn more)[^.]*\.?\s*$',
+            '',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r'\s*\(?https?://[^\s\)]+\)?\s*\.?\s*$', '', cleaned)
+        cleaned = re.sub(r'\s*\n+\s*', ' ', cleaned).strip()
+        return cleaned
 
-OUTPUT FORMAT (MUST follow exactly; 6 lines; no extra lines):
-Snapshot: <1 sentence: what the company is/does, include year+HQ if known>
-What they do: <2–3 clauses on core offering; be specific about the job-to-be-done>
-Products/services: <1 sentence naming key products/services or product categories; include key data types if relevant>
-Customers & markets: <who buys/uses it + typical industries + geography if known>
-Business model & distribution: <how it makes money + delivery channels (SaaS, API, licenses, services, etc.) if known>
-Ownership & key events: <ownership status/parent + notable funding/acquisitions/disposals with dates/amounts if known>
+    def _build_fallback_paragraph() -> str:
+        pub_priv = (ownership_status or ("public" if ticker else "private")).strip()
+        ticker_str = f" ({ticker})" if ticker else ""
+        category = primary_focus or primary_sectors or "company"
 
-OWNERSHIP RULES:
-- If PE-backed: specify the PE firm and when sponsorship occurred.
-- If VC-funded: list only the last officially confirmed round and main investors.
-- If no disclosed venture/PE backing: simply state "private" - do NOT mention lack of backing.
-- If public: state the exchange.
+        opening = f"{company_name} is a {pub_priv.lower()} {category.lower()} company{ticker_str}"
+        if headquarters:
+            opening += f" headquartered in {headquarters}"
+        if year_founded:
+            opening += f", founded in {year_founded}"
+        if former_name:
+            opening += f" (formerly {former_name})"
+        opening += "."
 
-FOR DATA/ANALYTICS PROVIDERS:
-- Describe data types (e.g., residential vs commercial real estate, financial instruments, etc.)
-- Specify distinct products if 2 or more exist.
-- Reader must understand what dataset is at the core of the offering.
-
-VERIFIED FIELDS (use these first; do NOT contradict them):
-- Company: {company_name}
-- Primary business focus: {primary_business_focus or "Unknown"}
-- Year founded: {year_founded or "Unknown"}
-- Headquarters: {headquarters or "Unknown"}
-- CEO: {ceo or "Unknown"}
-- Ownership status: {ownership_status or "Unknown"}
-
-Now generate the company profile using ONLY the verified information below and any reliable facts present in the additional context. Do NOT invent data.
-
-{combined_context}
-"""
-    result = openrouter_chat("openai/gpt-4o-mini", prompt, "Company Profile Writer v2")
-    # Validate the description
-    if not result or len(result.strip()) < 40:
-        return "❌ No factual description could be generated."
-    # Clean up - remove any trailing website mentions
-    result = result.strip()
-    # Remove common trailing patterns about websites
-    import re
-    result = re.sub(r'\s*(For more information|More information|Visit|Learn more)[^.]*\.?\s*$', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\s*\(?https?://[^\s\)]+\)?\s*\.?\s*$', '', result)
-    # Normalize to the expected 6-line format (robust against model drift).
-    expected_labels = [
-        "Snapshot:",
-        "What they do:",
-        "Products/services:",
-        "Customers & markets:",
-        "Business model & distribution:",
-        "Ownership & key events:",
-    ]
-
-    def _starts_with_label(line: str, label: str) -> bool:
-        return (line or "").strip().lower().startswith(label.lower())
-
-    raw_lines = [ln.strip() for ln in result.splitlines() if ln.strip()]
-    picked = {}
-    for ln in raw_lines:
-        for label in expected_labels:
-            if _starts_with_label(ln, label) and label not in picked:
-                picked[label] = ln
-                break
-
-    # If the model returned already-unlabeled lines, assume they are in order.
-    if not picked:
-        if len(raw_lines) >= len(expected_labels):
-            for i, label in enumerate(expected_labels):
-                picked[label] = f"{label} {raw_lines[i]}".strip()
-
-    # Deterministic fallbacks for missing required lines.
-    if "Snapshot:" not in picked:
-        parts = []
-        if primary_business_focus and primary_business_focus.strip() and primary_business_focus.strip().lower() not in ["unknown", "n/a"]:
-            parts.append(f"{company_name} is a {primary_business_focus.strip()} company")
+        if ownership_status or investors:
+            ownership_bits = [b for b in [ownership_status, f"known investors include {investors}" if investors else ""] if b]
+            ownership = " ".join(ownership_bits) + "."
         else:
-            parts.append(f"{company_name} is a company")
-        if year_founded and year_founded.strip().lower() not in ["unknown", "n/a"]:
-            parts.append(f"founded in {year_founded.strip()}")
-        if headquarters and headquarters.strip().lower() not in ["unknown", "n/a"]:
-            parts.append(f"headquartered in {headquarters.strip()}")
-        picked["Snapshot:"] = "Snapshot: " + ", ".join(parts) + "."
+            ownership = "Ownership structure is not publicly disclosed."
 
-    if "What they do:" not in picked:
-        picked["What they do:"] = "What they do: Unknown"
-    if "Products/services:" not in picked:
-        picked["Products/services:"] = "Products/services: Unknown"
-    if "Customers & markets:" not in picked:
-        picked["Customers & markets:"] = "Customers & markets: Unknown"
-    if "Business model & distribution:" not in picked:
-        picked["Business model & distribution:"] = "Business model & distribution: Unknown"
-    if "Ownership & key events:" not in picked:
-        ownership_txt = ownership_status.strip() if ownership_status else "Unknown"
-        picked["Ownership & key events:"] = f"Ownership & key events: {ownership_txt}"
+        leadership = f"{ceo} serves as CEO." if ceo else "Leadership is not publicly disclosed."
 
-    # Final output should be plain text (no bullet/label prefixes).
-    out_lines = []
-    for label in expected_labels:
-        ln = picked.get(label, "").strip()
-        if _starts_with_label(ln, label):
-            ln = ln[len(label):].strip()
-        out_lines.append(ln or "Unknown")
+        if primary_focus:
+            business = f"The company focuses on {primary_focus}."
+        elif primary_sectors:
+            business = f"The company operates in {primary_sectors}."
+        else:
+            business = "Business structure is not publicly disclosed."
 
-    return " ".join(out_lines).strip()
+        core_data = "Core data assets are not publicly disclosed."
+
+        financial_bits = []
+        if revenues_m:
+            rev_str = f"{revenues_currency} {revenues_m}M".strip() if revenues_currency else f"{revenues_m}M"
+            if revenues_year:
+                rev_str += f" (FY{revenues_year})"
+            financial_bits.append(f"reported revenue of {rev_str}")
+        if ev_m:
+            ev_str = f"{ev_currency} {ev_m}M".strip() if ev_currency else f"{ev_m}M"
+            if ev_year:
+                ev_str += f" ({ev_year})"
+            financial_bits.append(f"enterprise value of {ev_str}")
+        if ebitda_m:
+            ebitda_str = f"{ebitda_currency} {ebitda_m}M".strip() if ebitda_currency else f"{ebitda_m}M"
+            if ebitda_year:
+                ebitda_str += f" ({ebitda_year})"
+            financial_bits.append(f"EBITDA of {ebitda_str}")
+        financials = (
+            "Financial metrics include " + ", ".join(financial_bits) + "."
+            if financial_bits
+            else "Financial metrics are not publicly disclosed."
+        )
+
+        ma = "M&A history is not publicly disclosed."
+        scale = "Scale indicators are not publicly disclosed."
+
+        return " ".join([opening, ownership, leadership, business, core_data, financials, ma, scale]).strip()
+
+    result = openrouter_chat(MODEL_DESCRIPTION, prompt, "Company Profile Writer v3")
+    if not result or len(result.strip()) < 60:
+        print("   ⚠️ Primary description model failed; trying fallback")
+        result = openrouter_chat(MODEL_DESCRIPTION_FALLBACK, prompt, "Company Profile Writer v3 fallback") or ""
+
+    if result and len(result.strip()) >= 60:
+        return _clean_description(result)
+
+    print("   ⚠️ LLM description unavailable; using structured fallback")
+    return _build_fallback_paragraph()
 
 # ============================================================
 # 🔹 Subsidiary Data Generator
@@ -4917,13 +5130,11 @@ def generate_subsidiary_data(company_name: str, company_description: str = ""):
     query = f"{company_name} subsidiaries OR child companies site:linkedin.com OR site:crunchbase.com OR site:craft.co OR site:wikipedia.org"
     serp_results = []
     try:
-        params = {"q": query, "hl": "en", "gl": "us", "num": 30, "api_key": SERPAPI_KEY}
-        search = GoogleSearch(params)
-        serp_data = search.get_dict().get("organic_results", [])
+        serp_data = serper_search_sync(query, SERPAPI_KEY, num_results=30).get("organic_results", [])
         serp_results = [r.get("link") for r in serp_data if r.get("link")]
-        print(f"✅ Found {len(serp_results)} possible subsidiary links from SerpAPI.")
+        print(f"✅ Found {len(serp_results)} possible subsidiary links from Serper.")
     except Exception as e:
-        print(f"⚠️ SerpAPI subsidiary fetch failed: {e}")
+        print(f"⚠️ Serper subsidiary fetch failed: {e}")
 
     # Step 3️⃣: AI enrichment with Wikipedia + Serp context
     serp_context = "\n".join(serp_results[:20])
@@ -4950,7 +5161,7 @@ Additional links:
 Return ONLY valid JSON array (no text, no comments).
 """
 
-    ai_response = openrouter_chat("anthropic/claude-3.5-sonnet", prompt, "Subsidiaries Extractor")
+    ai_response = openrouter_chat("deepseek/deepseek-v4.1-flash", prompt, "Subsidiaries Extractor")
 
     try:
         match = re.search(r'\[.*\]', ai_response, re.S)

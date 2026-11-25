@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from api.auth import xano_client
+
 _BASE = os.getenv("XANO_BASE_URL", "https://xdil-abvj-o7rq.e2.xano.io").rstrip("/")
 _AUTH_PATH = os.getenv("XANO_AUTH_PATH", "/api:vnXelut6/auth/service-login")
 _CANDIDATES_GROUP = os.getenv("XANO_DATA_TYPE_GROUP", "/api:ZOgNudGF")
@@ -29,29 +31,6 @@ PROMPT_VERSION = os.getenv("DATA_TYPE_PROMPT_VERSION", "data_type_product_sellin
 _TIMEOUT = 60
 _RETRIES = 3
 
-_token = ""
-_lock = threading.Lock()
-
-
-def _login(force: bool = False) -> str:
-    global _token
-    with _lock:
-        if _token and not force:
-            return _token
-        email = (os.getenv("XANO_EMAIL") or "").strip()
-        password = (os.getenv("XANO_PASSWORD") or "").strip()
-        if not email or not password:
-            raise RuntimeError("XANO_EMAIL / XANO_PASSWORD not set in environment.")
-        r = requests.post(
-            _BASE + _AUTH_PATH, json={"email": email, "password": password}, timeout=30
-        )
-        r.raise_for_status()
-        _token = (r.json().get("authToken") or "").strip()
-        if not _token:
-            raise RuntimeError("Xano service-login returned no authToken")
-        return _token
-
-
 def _call(method: str, url: str, **kwargs) -> requests.Response:
     """Bearer-auth call: one re-login on 401, retries on 5xx/429/network errors."""
     kwargs.setdefault("timeout", _TIMEOUT)
@@ -59,13 +38,7 @@ def _call(method: str, url: str, **kwargs) -> requests.Response:
     last: Optional[Exception] = None
     for attempt in range(1, _RETRIES + 1):
         try:
-            r = requests.request(
-                method, url, headers={"Authorization": f"Bearer {_login()}"}, **kwargs
-            )
-            if r.status_code == 401 and not relogged:
-                relogged = True
-                _login(force=True)
-                continue
+            r = xano_client.request(method, url, **kwargs)
             if r.status_code == 429 or r.status_code >= 500:
                 raise requests.HTTPError(f"{r.status_code} {r.text[:200]}", response=r)
             return r

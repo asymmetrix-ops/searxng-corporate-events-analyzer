@@ -5,8 +5,9 @@
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
-from serpapi import GoogleSearch
 import os
+
+from serper_client import get_serper_api_key, serper_search_sync
 
 # Optional: Playwright for JS-heavy sites
 from playwright.sync_api import sync_playwright
@@ -79,7 +80,7 @@ def scrape_js_page(url, timeout=60000):
 # ============================================================
 def fetch_wikipedia_text(company_name):
     """
-    Fetches company information from Wikipedia using SerpAPI to find the relevant page.
+    Fetches company information from Wikipedia using Serper to find the relevant page.
 
     Args:
         company_name (str): The name of the company to search for.
@@ -89,17 +90,9 @@ def fetch_wikipedia_text(company_name):
     """
     # Construct search query to find Wikipedia page
     query = f"{company_name} site:wikipedia.org"
-    params = {
-        "q": query,
-        "hl": "en",
-        "gl": "us",
-        "num": 1,
-        "api_key": os.getenv("SERPAPI_KEY")
-    }
     try:
-        # Perform search using SerpAPI
-        search = GoogleSearch(params)
-        results = search.get_dict().get("organic_results", [])
+        api_key = get_serper_api_key()
+        results = serper_search_sync(query, api_key, num_results=1).get("organic_results", [])
         if not results:
             return ""
         wiki_url = results[0].get("link")

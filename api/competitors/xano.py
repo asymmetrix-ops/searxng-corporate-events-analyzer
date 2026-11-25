@@ -186,18 +186,15 @@ def competitors_of_company(company_id: int) -> List[Dict[str, Any]]:
 def write_competitors(
     company_id: int,
     peers: Optional[List[int]] = None,
-    potential_acquirers: Optional[List[int]] = None,
-    acquisition_targets: Optional[List[int]] = None,
     force_overwrite: bool = False,
     source: str = "AI",
 ) -> Dict[str, Any]:
     """PATCH /write_competitors. Everything this service writes is agent output,
-    so it is tagged source="AI" (the Xano endpoint defaults to "Human")."""
+    so it is tagged source="AI" (the Xano endpoint defaults to "Human").
+    Only `peers` is sent — the other arrays on the record are not ours to touch."""
     payload = {
         "company_id": company_id,
         "peers": peers or [],
-        "potential_acquirers": potential_acquirers or [],
-        "acquisition_targets": acquisition_targets or [],
         "force_overwrite": force_overwrite,
         "source": source,
     }

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import re
@@ -8,11 +9,14 @@ from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
 
 from dotenv import load_dotenv
+
+from toon_encode import encode_for_llm
 
 from searxng_analyzer import (
     generate_corporate_events,
@@ -27,6 +31,8 @@ from searxng_analyzer import (
 
 import requests
 from bs4 import BeautifulSoup
+
+from financial_metrics import search_financial_metrics
 
 
 def _parse_openrouter_json(raw: str) -> dict:
@@ -229,50 +235,115 @@ Return ONLY the JSON object, nothing else."""
 load_dotenv()
 
 XANO_BASE_URL = "https://xdil-abvj-o7rq.e2.xano.io"
-XANO_EMAIL    = os.getenv("XANO_EMAIL", "").strip()
-XANO_PASSWORD = os.getenv("XANO_PASSWORD", "").strip()
 SCRAPFLY_KEY  = os.getenv("SCRAPFLY_KEY", "").strip()
 
-# ── Xano auth token (fetched once at startup, refreshed on 401) ──────────────
-_xano_token: str = ""
-
-def _xano_login() -> str:
-    """POST credentials to Xano auth and return the bearer token."""
-    if not XANO_EMAIL or not XANO_PASSWORD:
-        print("⚠️  XANO_EMAIL / XANO_PASSWORD not set — investor search will be unavailable")
-        return ""
-    try:
-        resp = requests.post(
-            f"{XANO_BASE_URL}/api:vnXelut6/auth/login",
-            json={"email": XANO_EMAIL, "password": XANO_PASSWORD},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        token = resp.json().get("authToken", "")
-        if token:
-            print("🔑 Xano auth token obtained successfully")
-        else:
-            print("⚠️  Xano login succeeded but no authToken in response")
-        return token
-    except Exception as e:
-        print(f"⚠️  Xano login failed: {e}")
-        return ""
-
-def _get_xano_token(force_refresh: bool = False) -> str:
-    """Return cached token, refreshing if missing or forced."""
-    global _xano_token
-    if not _xano_token or force_refresh:
-        _xano_token = _xano_login()
-    return _xano_token
-
-# Attempt login at import time so the token is ready before the first request
-_xano_token = _xano_login()
+from api.auth import xano_client  # outbound Xano auth: service credentials, legacy fallback
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ============================================================
 # 🔹 FastAPI setup (placed early so routes can use `app`)
 # ============================================================
 app = FastAPI(title="SearXNG – Events UI (No Streamlit)")
+
+from api.ia_writer.router import router as ia_writer_router
+from api.da_classifier.router import router as da_classifier_router
+from api.description_writer.router import router as description_writer_router
+from api.mcp_detector.router import router as mcp_detector_router
+from api.products_users.router import router as products_users_router
+from api.competitors.router import router as competitors_router
+from api.company_classification.router import router as company_classification_router
+from api.financial_metrics.router import router as financial_metrics_router
+from api.data_type.router import router as data_type_router
+from api.ce_check.router import router as ce_check_router
+from api.dataset_import.router import router as dataset_import_router
+
+_XANO_FX = f"{XANO_BASE_URL}/api:3bHsQ7NL/fx"
+
+
+def _xano_fx_get(path: str, params: Optional[dict] = None):
+    r = xano_client.request("GET", f"{_XANO_FX}/{path}", params=params, timeout=15)
+    r.raise_for_status()
+    return r.json()
+    r.raise_for_status()
+
+
+def _xano_usd_per_unit(cur: str, year: str) -> Optional[float]:
+    """USD per 1 unit of `cur`, using the same rules as Xano's converter_flow:
+    FY already ended -> 12-month average (fx_rates_12m_avg) for that period end;
+    FY not yet ended -> latest daily rate (fx_rates_daily). FYE assumed Dec (Xano default).
+    Returns None if Xano has no rate."""
+    from datetime import date, timedelta
+    from api.financial_metrics.service import currency_id
+    cid = currency_id(cur)
+    if not cid:
+        return None
+    today = date.today()
+    period_end = date(int(year), 12, 31) if str(year).isdigit() else today
+    if period_end < today:
+        for row in _xano_fx_get("rates_12m_avg") or []:
+            if row.get("from_currency") == cid and str(row.get("period_end_date"))[:10] == period_end.isoformat():
+                if row.get("avg_usd_per_unit"):
+                    return float(row["avg_usd_per_unit"])
+    for back in range(0, 8):
+        d = (today - timedelta(days=back)).isoformat()
+        for row in _xano_fx_get("rates_daily", {"rate_date": d}) or []:
+            if row.get("currency_id") == cid and row.get("usd_per_unit"):
+                return float(row["usd_per_unit"])
+    return None
+
+
+def _to_usd(block: dict, value_key: str, cur_key: str, year_key: str = "") -> None:
+    """Convert block[value_key] from block[cur_key] to USD in place (no-op if USD/unknown/no Xano rate)."""
+    cur = (block.get(cur_key) or "").strip().upper()
+    raw = block.get(value_key)
+    if not cur or cur == "USD" or not raw:
+        return
+    try:
+        num = float(re.sub(r"[^\d.\-]", "", str(raw)))
+        fx = _xano_usd_per_unit(cur, str(block.get(year_key) or ""))
+    except Exception as e:
+        print(f"   ⚠️ FX lookup failed for {cur}: {e}")
+        return
+    if not fx:
+        return  # no Xano rate: leave original value and currency untouched
+    block[value_key] = str(round(num * fx, 2))
+    block[cur_key] = "USD"
+    block[value_key + "_original"] = f"{cur} {raw}"
+
+
+from api.auth.constants import SESSION_EMAIL_KEY, SESSION_TOKEN_KEY
+from api.auth.router import router as auth_router
+from api.auth.middleware import AuthMiddleware
+
+SESSION_SECRET = (
+    os.getenv("SESSION_SECRET")
+    or os.getenv("SECRET_KEY")
+    or "dev-only-change-me-in-production"
+)
+if SESSION_SECRET == "dev-only-change-me-in-production":
+    print("⚠️  SESSION_SECRET not set — using insecure dev default; set in production")
+
+
+app.add_middleware(AuthMiddleware)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    https_only=os.getenv("SESSION_HTTPS_ONLY", "").lower() in ("1", "true", "yes"),
+    same_site="lax",
+)
+
+app.include_router(auth_router, prefix="/api/auth", tags=["Auth"])
+app.include_router(ia_writer_router, prefix="/api/ia-writer", tags=["iA Writer"])
+app.include_router(da_classifier_router, prefix="/api/da-classifier", tags=["D&A Classifier"])
+app.include_router(description_writer_router, prefix="/generate_description", tags=["Description Writer"])
+app.include_router(mcp_detector_router, prefix="/api/mcp-detector", tags=["MCP Detector"])
+app.include_router(products_users_router, prefix="/api/products-users", tags=["Products & Users"])
+app.include_router(competitors_router, prefix="/api/competitors", tags=["Peers & Competitors"])
+app.include_router(company_classification_router, prefix="/api/company-classification", tags=["Company Classification"])
+app.include_router(financial_metrics_router, prefix="/api/financial-metrics", tags=["Financial Metrics"])
+app.include_router(data_type_router, prefix="/api/data-type", tags=["Data Type"])
+app.include_router(ce_check_router, tags=["Corporate Events Checker"])
+app.include_router(dataset_import_router, prefix="/api/dataset-import", tags=["Dataset Import"])
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
@@ -307,6 +378,84 @@ def check_company_by_url(website_url: str) -> Optional[dict]:
     except Exception as e:
         print(f"[Xano] check_company_by_url error: {e}")
         return None
+
+
+_CP_NAME_SUFFIX_RE = re.compile(
+    r",?\s*(Inc\.?|Incorporated|Corp\.?|Corporation|Ltd\.?|Limited|LLC|L\.L\.C\.?|"
+    r"LLP|L\.L\.P\.?|PLC|P\.L\.C\.?|Co\.?|Company|& Co\.?|S\.A\.?|SA|N\.V\.?|NV|GmbH|AG|SE|"
+    r"B\.V\.?|BV|Pty\.?\s*Ltd\.?|Pte\.?\s*Ltd\.?)$",
+    re.I,
+)
+
+
+def _normalize_company_name_for_match(name: str) -> str:
+    s = (name or "").strip().lower()
+    s = re.sub(r"\s*&\s*", "&", s)
+    s = re.sub(r"[’'\".,()/\\\-]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = _CP_NAME_SUFFIX_RE.sub("", s).strip()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _company_names_match(expected: str, found: str) -> bool:
+    """Loose match so website lookup cannot attach the wrong DB company."""
+    a = _normalize_company_name_for_match(expected)
+    b = _normalize_company_name_for_match(found)
+    if not a or not b:
+        return True  # nothing to validate against
+    if a == b:
+        return True
+    if a in b or b in a:
+        return True
+    a_parts = set(a.split())
+    b_parts = set(b.split())
+    if len(a_parts) >= 2 and len(b_parts) >= 2 and a_parts & b_parts:
+        return True
+    return False
+
+
+def _counterparty_name_candidates(company_name: str) -> List[str]:
+    raw = (company_name or "").strip()
+    if not raw:
+        return []
+    candidates = [raw]
+    cleaned = _CP_NAME_SUFFIX_RE.sub("", raw).strip()
+    if cleaned and cleaned.lower() != raw.lower():
+        candidates.append(cleaned)
+    return candidates
+
+
+def check_counterparty_in_xano(company_name: str = "") -> Optional[dict]:
+    """
+    Call Xano check_counterpaty with company_name only.
+    linkedin_url is intentionally never sent here.
+    """
+    company_name = (company_name or "").strip()
+    if not company_name:
+        return None
+    params = {"linkedin_url": "", "company_name": company_name}
+
+    endpoint = f"{XANO_BASE_URL}/api:8Bv5PK4I/check_counterpaty"
+    try:
+        resp = requests.get(endpoint, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("id"):
+            return data
+    except Exception as e:
+        print(f"[Xano] check_counterpaty error: {e}")
+    return None
+
+
+def lookup_counterparty_company(company_name: str = "") -> dict:
+    """
+    Resolve an existing counterparty company in Xano via check_counterpaty (company_name only).
+    """
+    for cand in _counterparty_name_candidates((company_name or "").strip()):
+        found = check_counterparty_in_xano(company_name=cand)
+        if found:
+            return {**found, "matched_by": "company_name", "found": True}
+    return {"id": None, "found": False}
 
 
 def get_company_by_id(company_id: int) -> Optional[dict]:
@@ -1065,25 +1214,28 @@ Rules:
 - Currency: ISO code (USD, EUR, GBP, CHF, etc.). Map $->USD, €->EUR, £->GBP.
 - deal_terms: brief M&A deal structure only (e.g. "all-cash acquisition", "all-stock merger"). Use "" for funding events.
 - If unknown, use "" for strings and null for numbers. Keep keys present.
-- long_description: write a concise, neutral, professional paragraph (no bullet points) describing what happened using only verifiable facts from the provided text. Include absolute dates when available. If terms are undisclosed, state that neutrally.
+- long_description: 2-4 sentences. No bullet points. Do NOT open with a date ("On March 4...", "In 2021..."). Follow this formula: [Party A — name + one-clause descriptor that signals what they do] + [event verb] + [Party B — name + one-clause descriptor] + [deal value if known, else "for undisclosed terms"] + [what it adds or who funded it, only if explicitly stated in the text]. Never use adjectives like "leading", "innovative", "major". Example: "KKR, a US private equity firm, acquired Argus Media, a price reporting agency covering energy and agricultural commodity markets, in a £1.2 billion leveraged buyout, to expand its financial data and business services portfolio."
+
+INVESTOR EXTRACTION — CRITICAL (Fix 3):
+Pay special attention to investor names that appear in any of these positions:
+- In executive quotes: "we welcome X, Y, and Z as investors" — extract X, Y, Z.
+- After "including": "investors including A, B, and C" — extract all named.
+- After "alongside", "with participation from", "joined by", "co-led by".
+- Even if followed by "and many others" or "among others" — the named ones before that phrase ARE valid and MUST be captured. Do not stop extracting when you see "and many others".
+- Both "new investors" AND "existing/returning investors" should be included.
+- Investors named anywhere in the page — body text, quotes, captions — not just the opening paragraph.
 
 Announcement URL: {url}
 Page text (truncated):
-\"\"\"{text[:8000]}\"\"\"
+\"\"\"{text[:24000]}\"\"\"
 """
-    raw = openrouter_chat("openai/gpt-4o-mini", prompt, "ai-extract-event")
-    if not raw:
-        return {}
-    try:
-        cleaned = raw.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.strip("`")
-            cleaned = cleaned.replace("json", "", 1).strip()
-        parsed = json.loads(cleaned)
+    from smart_enrich_helpers import parse_json_loose
+    for attempt in range(2):  # retry once: empty replies/timeouts were silently returning {}
+        raw = openrouter_chat("openai/gpt-4o-mini", prompt, "ai-extract-event", 60)
+        parsed = parse_json_loose(raw)
         if isinstance(parsed, dict):
             return parsed
-    except Exception as e:
-        print(f"[AI extract] JSON parse error: {e} / raw: {raw[:200]}")
+        print(f"[AI extract] attempt {attempt + 1} unusable: {(raw or '')[:200]}")
     return {}
 
 
@@ -1141,9 +1293,20 @@ def enrich_ai_events_with_llm(events: List[dict], max_enrich: int = 5) -> List[d
                                     merged["event_short"] = merged.get("event_short", v) or v
                                 else:
                                     merged[k] = merged.get(k) or v
-                        # Counterparties could be merged later into UI; keep as payload
-                        if ai.get("counterparties"):
-                            merged["ai_counterparties"] = ai["counterparties"]
+                        # Fix 1: merge new counterparties discovered by AI extraction
+                        new_cps = ai.get("counterparties") or []
+                        if new_cps:
+                            existing_cps = merged.get("counterparties") or []
+                            existing_names = {
+                                (cp.get("company_name") or cp.get("name") or "").lower().strip()
+                                for cp in existing_cps
+                            }
+                            for cp in new_cps:
+                                cp_name = (cp.get("company_name") or cp.get("name") or "").lower().strip()
+                                if cp_name and cp_name not in existing_names:
+                                    existing_cps.append(cp)
+                                    existing_names.add(cp_name)
+                            merged["counterparties"] = existing_cps
             except Exception as e:
                 print(f"[AI enrich] failed for {src}: {e}")
 
@@ -1152,7 +1315,7 @@ def enrich_ai_events_with_llm(events: List[dict], max_enrich: int = 5) -> List[d
     return enriched
 
 
-def ai_enrich_single_event(event: Dict[str, Any]) -> Dict[str, Any]:
+def ai_enrich_single_event(event: Dict[str, Any], style: str = "default") -> Dict[str, Any]:
     """
     Enrich a single event with evidence extraction.
     """
@@ -1195,6 +1358,13 @@ def ai_enrich_single_event(event: Dict[str, Any]) -> Dict[str, Any]:
     # Multi-source corroboration (best-effort). We pass short excerpts to the model.
     corroborating = get_corroborating_sources(title=title, company=company, source_url=source_url, max_sources=3)
 
+    # style="checker" (Corporate Events Checker drafts): reviewers want a one-sentence description and a tight long description.
+    checker = style == "checker"
+    desc_key = ' "description": "",\n' if checker else ""
+    desc_rule = (
+        '- description: ONE sentence, at most 140 characters, same formula (Party A + verb + Party B + value), no adjectives, no trailing clauses.\n'
+        '- long_description OVERRIDE: 2 sentences, at most 300 characters, only facts about THIS event (never other rounds or later years).\n'
+    ) if checker else ""
     prompt = f"""
 You are a financial analyst who writes concise, professional, neutral descriptions of recently closed corporate finance events for clients.
 Your purpose is to help clients quickly understand what happened and why, using only verifiable facts.
@@ -1211,7 +1381,7 @@ Return STRICT one-line JSON (no code fences) with keys:
  "announcement_date": "",
  "deal_type": "",
  "deal_status": "",
- "long_description": "",
+{desc_key} "long_description": "",
  "amount": null,
  "currency": "",
  "amount_status": "",
@@ -1235,9 +1405,9 @@ Rules:
 - parties: include target/investor/partner roles if evident.
 - evidence_links: up to 3 URLs found in page (absolute URLs).
 - Use empty strings for unknown strings; null for unknown numbers.
-- long_description: MUST be a single paragraph (no bullet points). 3–6 sentences max. Neutral tone. Include announcement and/or close date if known. Mention strategic rationale only if explicitly stated in sources (e.g., expansion, product, market).
+- long_description: 3-6 sentences. Single paragraph, no bullet points. Do NOT open with a date. Follow this formula: [Party A — name + one-clause descriptor that signals what they do] + [event verb] + [Party B — name + one-clause descriptor] + [deal value if known, else "for undisclosed terms"] + [what it adds or who funded it, only if explicitly stated]. Then add: deal structure/financing terms if known; regulatory or closing conditions; any named strategic rationale quoted from sources. NEVER use adjectives like "leading", "innovative", "major". NEVER invent facts. Example: "KKR, a US private equity firm, acquired Argus Media, a price reporting agency covering energy and agricultural commodity markets, in a £1.2 billion leveraged buyout. The transaction was financed with a combination of equity from KKR's infrastructure fund and senior secured debt. Argus stated the deal would accelerate its expansion into emissions and carbon markets data."
 
-Context:
+{desc_rule}Context:
 - Event title hint: {title}
 - Company: {company}
 - Counterparties: {", ".join(cp_names)}
@@ -1247,8 +1417,10 @@ Context:
 Primary source material (source_url; publish_date={extract_publish_date_from_html(html)}):
 \"\"\"{text[:9000]}\"\"\"
 
-Corroborating sources (may be empty):
-{json.dumps(corroborating, ensure_ascii=False)[:14000]}
+Corroborating sources (may be empty; TOON format — header line lists fields, each following line is one source):
+```toon
+{encode_for_llm(corroborating)[:14000]}
+```
 """
 
     raw = openrouter_chat("openai/gpt-4o-mini", prompt, "ai-enrich-event")
@@ -1451,7 +1623,51 @@ async def enrich_event(payload: Dict[str, Any]) -> JSONResponse:
         enriched = ai_enrich_single_event(ev)
         if "error" in enriched:
             return JSONResponse(enriched, status_code=400)
-        return JSONResponse({"enriched_event": enriched})
+
+        # Fix 1: merge enriched data back into the original event dict
+        merged = dict(ev)
+
+        # Scalar field mapping (ai_enrich_single_event uses different key names)
+        scalar_map = {
+            "title": "title",
+            "announcement_date": "announcement_date",
+            "deal_type": "deal_type",
+            "deal_status": "deal_status",
+            "long_description": "long_description",
+            "amount": "investment_amount_m",
+            "currency": "investment_currency",
+            "stage": "funding_stage",
+        }
+        for src_key, dst_key in scalar_map.items():
+            v = enriched.get(src_key)
+            if v not in (None, ""):
+                merged[dst_key] = merged.get(dst_key) or v
+
+        # Fix 1: merge counterparties from enrichment (ai_enrich uses "parties" key)
+        new_parties = enriched.get("parties") or enriched.get("counterparties") or []
+        if new_parties:
+            existing_cps = list(merged.get("counterparties") or [])
+            existing_names = {
+                (cp.get("company_name") or cp.get("name") or "").lower().strip()
+                for cp in existing_cps
+            }
+            for p in new_parties:
+                p_name = (p.get("name") or p.get("company_name") or "").lower().strip()
+                if p_name and p_name not in existing_names:
+                    # Normalise to the counterparty schema used elsewhere
+                    existing_cps.append({
+                        "company_name": p.get("name") or p.get("company_name", ""),
+                        "type_id": p.get("type_id", 26),
+                        "type": p.get("role") or p.get("type") or "Investor (unknown)",
+                        "role_description": p.get("role") or "",
+                        "company_linkedin_url": p.get("linkedin") or "",
+                        "press_release_url": p.get("website") or "",
+                        "individuals": [],
+                    })
+                    existing_names.add(p_name)
+            merged["counterparties"] = existing_cps
+
+        return JSONResponse({"enriched_event": merged})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
@@ -1481,13 +1697,17 @@ async def smart_enrich_event(payload: Dict[str, Any]) -> JSONResponse:
         # Step 1: Fetch and parse the source URL (improved parsing)
         # =====================================================
         print(f"   📄 Step 1: Parsing source URL...")
-        html = fetch_html(url, force_scrapfly=True)
-        if html:
-            soup = BeautifulSoup(html, "html.parser")
-            body_text = soup.get_text(" ", strip=True)[:15000]  # Limit text
-            
+        from smart_enrich_helpers import fetch_page_text, normalize_url, ai_extract_investors, merge_counterparties
+        url = normalize_url(url)
+        body_text, fetch_method = fetch_page_text(url)
+        warnings: List[str] = []
+        html = fetch_html(url, force_scrapfly=False) if body_text else None  # cheap direct GET, only for JSON-LD/meta dates
+        if body_text:
+            if not html:
+                html = ""
+            # body_text is already cleaned (article/main, no nav/scripts), up to 40k chars
             # Extract structured data (JSON-LD, meta tags) for dates
-            structured = extract_structured_data(html, url)
+            structured = extract_structured_data(html, url) if html else {}
             if structured.get("announcement_date"):
                 result["announcement_date"] = structured["announcement_date"]
                 print(f"   ✅ Found date in structured data: {result['announcement_date']}")
@@ -1523,8 +1743,25 @@ async def smart_enrich_event(payload: Dict[str, Any]) -> JSONResponse:
                     result["closed_date"] = ai_data["closed_date"]
                 
                 print(f"   ✅ AI extracted from source: title={bool(result.get('title'))}, date={bool(result.get('announcement_date'))}, amount={bool(result.get('investment_amount_m'))}")
+            else:
+                warnings.append("AI extraction from the page returned nothing; fields may be filled from web search only.")
+
+            # Dedicated, chunked investor pass so long investor lists (10+) are not truncated
+            try:
+                extra_investors = ai_extract_investors(body_text, url, openrouter_chat)
+                if extra_investors:
+                    before = len(result.get("counterparties") or [])
+                    result["counterparties"] = merge_counterparties(result.get("counterparties") or [], extra_investors)
+                    print(f"   ✅ Investor pass: {len(extra_investors)} named, counterparties {before} → {len(result['counterparties'])}")
+            except Exception as e:
+                print(f"   ⚠️ Investor pass failed: {e}")
+            result["fetch_method"] = fetch_method
         else:
             print(f"   ⚠️ Could not fetch source URL")
+            warnings.append(
+                "Could not read the page (blocked, JavaScript-only or unreachable). "
+                "Try the print/PDF version, or paste the press release text."
+            )
         
         # =====================================================
         # Step 2: Check completeness of key fields
@@ -1576,7 +1813,30 @@ async def smart_enrich_event(payload: Dict[str, Any]) -> JSONResponse:
                     result["investment_currency"] = enriched["currency"]
                 if enriched.get("stage") and not result.get("funding_stage"):
                     result["funding_stage"] = enriched["stage"]
-                    
+
+                # Fix 1: merge counterparties/parties from web enrichment
+                new_parties = enriched.get("parties") or enriched.get("counterparties") or []
+                if new_parties:
+                    existing_cps = list(result.get("counterparties") or [])
+                    existing_names = {
+                        (cp.get("company_name") or cp.get("name") or "").lower().strip()
+                        for cp in existing_cps
+                    }
+                    for p in new_parties:
+                        p_name = (p.get("name") or p.get("company_name") or "").lower().strip()
+                        if p_name and p_name not in existing_names:
+                            existing_cps.append({
+                                "company_name": p.get("name") or p.get("company_name", ""),
+                                "type_id": p.get("type_id", 26),
+                                "type": p.get("role") or p.get("type") or "Investor (unknown)",
+                                "role_description": p.get("role") or "",
+                                "company_linkedin_url": p.get("linkedin") or "",
+                                "press_release_url": p.get("website") or "",
+                                "individuals": [],
+                            })
+                            existing_names.add(p_name)
+                    result["counterparties"] = existing_cps
+
                 print(f"   ✅ Web enrichment complete")
         else:
             print(f"   ✅ Source parsing sufficient, skipping web search")
@@ -1586,7 +1846,7 @@ async def smart_enrich_event(payload: Dict[str, Any]) -> JSONResponse:
         # =====================================================
         result = validate_enriched_dates(result)
         
-        return JSONResponse({"enriched_event": result, "source": "smart_enrich"})
+        return JSONResponse({"enriched_event": result, "source": "smart_enrich", "warnings": warnings})
         
     except Exception as e:
         print(f"   ❌ Smart enrich error: {e}")
@@ -1597,6 +1857,50 @@ async def smart_enrich_event(payload: Dict[str, Any]) -> JSONResponse:
 # 🔹 Routes
 # ============================================================
 
+@app.get("/companies_search", response_class=JSONResponse)
+async def companies_search(name: str = "", q: str = ""):
+    """
+    Proxy for the Xano company name lookup endpoint.
+    Used by the Owner / Acquirer picker (searches all companies, not just investors).
+    """
+    search_name = (name or q).strip()
+    if not search_name:
+        return JSONResponse([])
+
+    xano_url = f"{XANO_BASE_URL}/api:8Bv5PK4I/new_company"
+    params = {"name": search_name}
+
+    try:
+        resp = xano_client.request("GET", xano_url, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        # Filter out blank-name rows the API sometimes returns
+        if isinstance(data, list):
+            data = [row for row in data if (row.get("name") or "").strip()]
+        return JSONResponse(data)
+    except Exception as e:
+        print(f"[companies_search] error: {e}")
+        return JSONResponse([], status_code=502)
+
+
+@app.get("/counterparty_company_lookup", response_class=JSONResponse)
+async def counterparty_company_lookup(company_name: str = ""):
+    """
+    Proxy for counterparty company existence checks (Check button on CE counterparties).
+    Calls check_counterpaty with company_name only. linkedin_url and website_url are ignored.
+    """
+    name = (company_name or "").strip()
+    if not name:
+        return JSONResponse({"id": None, "found": False, "error": "Provide company_name"}, status_code=400)
+
+    try:
+        result = lookup_counterparty_company(company_name=name)
+        return JSONResponse(result)
+    except Exception as e:
+        print(f"[counterparty_company_lookup] error: {e}")
+        return JSONResponse({"id": None, "found": False, "error": str(e)}, status_code=502)
+
+
 @app.get("/investors_search", response_class=JSONResponse)
 async def investors_search(q: str = "", page: int = 1, per_page: int = 25):
     """
@@ -1606,17 +1910,8 @@ async def investors_search(q: str = "", page: int = 1, per_page: int = 25):
     xano_url = f"{XANO_BASE_URL}/api:y4OAXSVm/investors_with_d_a_list"
     params = {"page": page, "per_page": per_page, "Search_Query": q.lower()}
 
-    def _call(token: str):
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        return requests.get(xano_url, params=params, headers=headers, timeout=10)
-
-    token = _get_xano_token()
     try:
-        resp = _call(token)
-        if resp.status_code == 401:
-            # Token may have expired — refresh once and retry
-            token = _get_xano_token(force_refresh=True)
-            resp = _call(token)
+        resp = xano_client.request("GET", xano_url, params=params, timeout=10)
         resp.raise_for_status()
         return JSONResponse(resp.json())
     except Exception as e:
@@ -1659,21 +1954,21 @@ async def investors_create(request: Request):
         "primary_business_focus_id": primary_business_focus_id,
     }
 
-    def _call(token: str):
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        return requests.post(xano_url, json=payload, headers=headers, timeout=10)
-
     try:
-        token = _get_xano_token()
-        resp = _call(token)
-        if resp.status_code == 401:
-            token = _get_xano_token(force_refresh=True)
-            resp = _call(token)
+        resp = xano_client.request("POST", xano_url, json=payload, timeout=10)
         resp.raise_for_status()
         return JSONResponse(resp.json())
     except Exception as e:
         print(f"[investors_create] error: {e}")
         return JSONResponse({"error": str(e)}, status_code=502)
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request) -> HTMLResponse:
+    """Public login page — required before accessing the search engine UI."""
+    if request.session.get(SESSION_TOKEN_KEY):
+        return RedirectResponse("/", status_code=302)
+    return templates.TemplateResponse("login.html", {"request": request})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1691,8 +1986,73 @@ async def index(request: Request) -> HTMLResponse:
         {
             "request": request,
             "xano_base_url": XANO_BASE_URL,
+            "auth_email": request.session.get(SESSION_EMAIL_KEY, ""),
+            "auth_token": request.session.get(SESSION_TOKEN_KEY, ""),
         },
     )
+
+
+@app.post("/api/financial_metrics", response_class=JSONResponse)
+async def financial_metrics_api(payload: Dict[str, Any]) -> JSONResponse:
+    """
+    Run standalone financial metrics analysis for a company.
+    Requires session login or Authorization: Bearer <Xano authToken>.
+    Body: {
+      "company_name": "Acme",
+      "website": "https://acme.com",
+      "target_year": 2025,
+      "ownership": "Private",          // optional — from UI/DB
+      "company_id": 123                // optional — Xano lookup for ownership
+    }
+    """
+    company_name = (payload or {}).get("company_name", "").strip()
+    website = (payload or {}).get("website", "").strip()
+    if not company_name or not website:
+        return JSONResponse({"error": "company_name and website are required"}, status_code=400)
+
+    kwargs: Dict[str, Any] = {"company_name": company_name, "website": website}
+    raw_year = (payload or {}).get("target_year")
+    if raw_year is not None:
+        try:
+            kwargs["target_year"] = int(raw_year)
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "target_year must be an integer"}, status_code=400)
+
+    ownership_label = (
+        (payload or {}).get("ownership")
+        or (payload or {}).get("ownership_type")
+        or ""
+    ).strip()
+    if ownership_label:
+        kwargs["ownership_label"] = ownership_label
+
+    raw_ownership = (payload or {}).get("ownership_bin", "").strip().lower()
+    if raw_ownership in ("public", "private"):
+        kwargs["ownership"] = raw_ownership
+    elif not ownership_label:
+        company_id = (payload or {}).get("company_id")
+        db_company = None
+        try:
+            if company_id:
+                db_company = get_company_by_id(int(company_id))
+            else:
+                existing = check_company_by_url(website)
+                if existing and existing.get("id"):
+                    db_company = get_company_by_id(int(existing["id"]))
+        except (TypeError, ValueError):
+            db_company = None
+
+        if db_company:
+            company_info = db_company.get("Company", db_company)
+            ownership_block = company_info.get("_ownership_type") or {}
+            db_label = (ownership_block.get("ownership") or "").strip()
+            if db_label:
+                kwargs["ownership_label"] = db_label
+                print(f"[FinMetrics API] Ownership from Xano DB: {db_label}")
+
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, lambda: search_financial_metrics(**kwargs))
+    return JSONResponse(result)
 
 
 @app.post("/api/search_company_headquarters", response_class=JSONResponse)
@@ -2249,9 +2609,13 @@ async def refresh_db(payload: Dict[str, Any]) -> JSONResponse:
 
 
 @app.post("/analyze", response_class=JSONResponse)
-async def analyze(payload: Dict[str, Any]) -> JSONResponse:
+async def analyze(request: Request, payload: Dict[str, Any]) -> JSONResponse:
     """
-    Body: { "query": "https://heliointelligence.com/" }
+    Body: { "query": "https://heliointelligence.com/", "query_version": "v1"|"v2" }
+
+    URL params:
+      ?query_version=v2        — override query engine (also settable in body)
+      ?debug_queries=1         — return query list only, no SerpAPI calls
 
     Returns JSON:
     {
@@ -2267,6 +2631,45 @@ async def analyze(payload: Dict[str, Any]) -> JSONResponse:
     query = payload.get("query", "").strip()
     if not query:
         return JSONResponse({"error": "Missing 'query' field"}, status_code=400)
+
+    # ── Query version routing (body takes precedence; URL param is fallback) ─
+    # Accepted values: "v1" (default, existing behaviour) | "v2" (new engine)
+    query_version: str = (
+        payload.get("query_version")
+        or request.query_params.get("query_version")
+        or "v1"
+    ).strip().lower()
+    if query_version not in ("v1", "v2"):
+        query_version = "v1"
+
+    # ── Debug shortcut: ?debug_queries=1 ─────────────────────────────────────
+    # Returns the query list as JSON without hitting SerpAPI.
+    # Use for A/B validation before spending API credits.
+    debug_queries_mode = (
+        request.query_params.get("debug_queries") == "1"
+        or payload.get("debug_queries") is True
+    )
+    if debug_queries_mode and query_version == "v2":
+        from urllib.parse import urlparse as _up
+        _raw = query
+        if _raw.startswith(("http://", "https://")):
+            _domain = _up(_raw).netloc.replace("www.", "").split(":")[0]
+            _name = _domain.split(".")[0].replace("-", " ").title()
+        else:
+            _name = _raw
+        from query_builder_v2 import build_queries_v2
+        from searxng_analyzer import detect_company_type
+        from serper_client import get_serpapi_key
+        _cls = detect_company_type(_name, get_serpapi_key())
+        _qs = build_queries_v2(_name, _cls)
+        return JSONResponse({
+            "debug": True,
+            "version": "v2",
+            "company_name": _name,
+            "classification": _cls,
+            "queries": _qs,
+            "count": len(_qs),
+        })
 
     raw_options = payload.get("options") or {}
     if not isinstance(raw_options, dict):
@@ -2371,11 +2774,18 @@ async def analyze(payload: Dict[str, Any]) -> JSONResponse:
             return {"summary_md": "", "description": "", "wiki_text": ""}
 
     def task_events():
-        """Generate corporate events"""
+        """Generate corporate events — routes to v1 or v2 engine based on query_version."""
         try:
+            if query_version == "v2":
+                from query_builder_v2 import generate_corporate_events_v2
+                print(f"[AI] task_events → query engine v2", flush=True)
+                return generate_corporate_events_v2(query, max_events=20) or []
+            # Default: v1 (original engine — searxng_analyzer.py untouched)
+            print(f"[AI] task_events → query engine v1", flush=True)
             return generate_corporate_events(query, max_events=20) or []
         except Exception as e:
             print(f"[AI] Events task error: {e}")
+            traceback.print_exc()
             return []
 
     def task_management():
@@ -2892,6 +3302,12 @@ async def analyze(payload: Dict[str, Any]) -> JSONResponse:
                 if is_valid_value(val):
                     EBITDA["EBITDA_m"] = val
 
+        # CMS fields are labelled USD millions: convert non-USD figures to USD
+        # (the description text keeps the original currency).
+        _to_usd(revenues, "revenues_m", "revenues_currency", "years_id")
+        _to_usd(ev_data, "ev_value", "ev_currency", "ev_year")
+        _to_usd(EBITDA, "EBITDA_m", "EBITDA_currency", "EBITDA_year")
+
         # Always try web search to correct press page: prefer domain-based result
         search_input = website or company_name
         if search_input:
@@ -3025,6 +3441,13 @@ async def analyze(payload: Dict[str, Any]) -> JSONResponse:
         max_len = max(len(ai_keywords), len(db_keywords))
         similarity = overlap / max_len if max_len > 0 else 0.0
         return similarity >= threshold
+
+    # Events where the analysed company is not a party (search noise / adjacent deals):
+    # kept out of ai_events/missing_events so they are never offered as the company's own events.
+    from searxng_ce_helpers import split_events_by_main_company
+    ai_events, related_events = split_events_by_main_company(ai_events or [])
+    if related_events:
+        print(f"[AI] ⚠️ {len(related_events)} event(s) moved to related_events (company not a party)", flush=True)
 
     matched_events: List[dict] = []
     missing_events: List[dict] = []
@@ -3258,6 +3681,7 @@ async def analyze(payload: Dict[str, Any]) -> JSONResponse:
             "ai_overview": ai_overview,
             "db_events": db_events,
             "ai_events": ai_events,
+            "related_events": related_events,
             "missing_events": missing_events,
             "matched_events": matched_events,
             "top_management": top_management,
