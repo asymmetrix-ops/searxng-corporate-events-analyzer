@@ -33,12 +33,12 @@ Fetch = Callable[[str], Tuple[bytes, str]]  # url -> (body, content-type)
 def default_fetch(url: str) -> Tuple[bytes, str]:
     with requests.get(url, headers={"User-Agent": UA, "Accept": "*/*"}, timeout=TIMEOUT, stream=True) as r:
         r.raise_for_status()
-        body = b""
+        body = bytearray()
         for chunk in r.iter_content(1 << 20):
             body += chunk
             if len(body) > MAX_BYTES:
                 raise ValueError(f"the page is larger than {MAX_BYTES // 1048576} MB")
-        return body, r.headers.get("content-type", "")
+        return bytes(body), r.headers.get("content-type", "")
 
 
 def allowed_by_robots(url: str, fetch: Fetch = default_fetch) -> Tuple[bool, str]:
@@ -54,21 +54,31 @@ def allowed_by_robots(url: str, fetch: Fetch = default_fetch) -> Tuple[bool, str
 
 
 def tidy(records: List[dict]) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Flat rows sharing one column list (a column a record lacks is None). Built in place: no second copy of the table."""
     flat = [x.flatten(r) for r in records]
-    cols: List[str] = []
+    cols = list(dict.fromkeys(k for r in flat for k in r))
     for r in flat:
-        for k in r:
-            if k not in cols:
-                cols.append(k)
-    return cols, [{c: r.get(c) for c in cols} for r in flat]
+        for c in cols:
+            r.setdefault(c, None)
+    return cols, flat
 
 
-def to_csv(cols: List[str], rows: List[Dict[str, Any]]) -> str:
+def iter_csv(cols: List[str], rows: List[Dict[str, Any]], batch: int = 500):
+    """The table as CSV text in chunks, so a big table is never held a second time as one string."""
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
-    w.writerows(rows)
-    return buf.getvalue()
+    for i, r in enumerate(rows, 1):
+        w.writerow(r)
+        if i % batch == 0:
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate()
+    yield buf.getvalue()
+
+
+def to_csv(cols: List[str], rows: List[Dict[str, Any]]) -> str:
+    return "".join(iter_csv(cols, rows))
 
 
 def _browser_records(url: str) -> List[dict]:
@@ -112,12 +122,14 @@ def import_dataset(url: str, *, fetch: Fetch = default_fetch, browser: Optional[
     except Exception as exc:
         attempts["fetch"] = f"could not load the page: {str(exc)[:200]}"
         body, ctype = b"", ""
-    html = "" if x.is_file_url(url, ctype) else body.decode("utf-8", errors="replace")
-    expected = x.expected_total(html) if html else None
+    is_file = x.is_file_url(url, ctype)
+    page = b"" if is_file else body  # kept as bytes: decoded to text only if a later tier needs it
+    expected = x.expected_total(page) if page else None
     result["expected"] = expected
 
     def finish(tier: str, records: List[dict]) -> bool:
         cols, rows = tidy(records)
+        records.clear()  # the flat rows replace the raw records: one copy of the table, not two
         result.update(tier=tier, columns=cols, rows=rows, row_count=len(rows))
         if expected and len(rows) < COMPLETE_RATIO * expected:
             attempts[tier] = f"incomplete: {len(rows)} rows, the page states {expected}"
@@ -129,7 +141,7 @@ def import_dataset(url: str, *, fetch: Fetch = default_fetch, browser: Optional[
         return True
 
     # 1. file (the link itself, or one on the page)
-    if body and x.is_file_url(url, ctype):
+    if body and is_file:
         try:
             recs = x.file_records(body, url, ctype)
             if len(recs) >= 1 and finish("file", recs):
@@ -137,7 +149,20 @@ def import_dataset(url: str, *, fetch: Fetch = default_fetch, browser: Optional[
             attempts.setdefault("file", "no rows")
         except Exception as exc:
             attempts["file"] = f"could not read the file: {str(exc)[:200]}"
-    elif html:
+    elif page:
+        # 2. data embedded in the page (works on the raw bytes, so a big page is never held as text)
+        try:
+            recs = x.embedded_records(page)
+        except Exception as exc:
+            recs, attempts["embedded"] = [], f"error: {str(exc)[:150]}"
+        if recs and finish("embedded", recs):
+            return result
+        attempts.setdefault("embedded", "no table of records inside the page")
+        del recs
+        html = page.decode("utf-8", errors="replace")
+        page = body = b""
+
+        # 1b. a file linked from the page
         links = x.file_links(html, url)
         if links:
             try:
@@ -150,15 +175,6 @@ def import_dataset(url: str, *, fetch: Fetch = default_fetch, browser: Optional[
                 attempts["file"] = f"{links[0]}: {str(exc)[:150]}"
         else:
             attempts["file"] = "no file link on the page"
-
-        # 2. data embedded in the page
-        try:
-            recs = x.embedded_records(html)
-        except Exception as exc:
-            recs, attempts["embedded"] = [], f"error: {str(exc)[:150]}"
-        if recs and finish("embedded", recs):
-            return result
-        attempts.setdefault("embedded", "no table of records inside the page")
 
         # 3. HTML table, following "next" links
         try:

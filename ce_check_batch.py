@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List
+from typing import Optional, Any, Callable, Dict, List
 
 import ce_check_job as job  # loads .env first
 from api.ce_check.service import default_deps
@@ -79,14 +79,44 @@ def openrouter_budget():
         return None, f"could not read the key budget: {exc}"
 
 
-COST_PER_COMPANY = 0.15  # dollars, rough upper estimate; the real figure is still to be measured
+COST_PER_COMPANY = 0.08  # dollars: measured 0.04-0.064 per company on two batches of 20 (OpenRouter only)
 
 
-def pick_candidates(token: str, n: int, force: bool) -> List[Dict[str, Any]]:
-    params: Dict[str, Any] = {"max_companies": n}
-    if force:
-        params["force"] = "true"
-    return (job.xano("GET", "/candidates", token, params=params).get("items") or [])[:n]
+def pick_candidates(token: str, n: int, force: bool, windows: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """The first n companies of /candidates, across ALL its pages (a page holds ~100). The count is checked against
+    total_matched, so a short read is reported, never silent."""
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    page, total_matched, total_pages = 1, None, None
+    while len(items) < n:
+        params: Dict[str, Any] = {"max_companies": n, "page": page, **(windows or {})}
+        if force:
+            params["force"] = "true"
+        for attempt in range(4):  # Xano answers an occasional 500 ("Invalid name: ...") that passes on the next call
+            try:
+                data = job.xano("GET", "/candidates", token, params=params)
+                break
+            except Exception as exc:
+                if attempt == 3:
+                    raise
+                print(f"[batch] /candidates page {page} failed ({str(exc)[:120]}); retry {attempt + 1}", flush=True)
+                time.sleep(3 * (attempt + 1))
+        batch = data.get("items") or []
+        total_matched = data.get("total_matched", total_matched)
+        total_pages = data.get("total_pages", total_pages)
+        for it in batch:
+            if it.get("company_id") not in seen:
+                seen.add(it.get("company_id"))
+                items.append(it)
+        print(f"[batch] candidates page {page}/{total_pages or '?'}: +{len(batch)} (collected {len(items)} of {total_matched} matched)", flush=True)
+        if not batch or not data.get("has_more"):
+            break
+        page += 1
+    items = items[:n]
+    want = min(n, total_matched) if isinstance(total_matched, int) else None
+    if want is not None and len(items) < want:
+        print(f"[batch] WARNING: read {len(items)} candidates, expected {want} (total_matched {total_matched})", flush=True)
+    return items
 
 
 def main() -> int:
@@ -99,15 +129,26 @@ def main() -> int:
     ap.add_argument("--max-events", type=int, default=20)
     ap.add_argument("--max-findings", type=int, default=20)
     ap.add_argument("--force", action="store_true", help="ignore cooldown when reading /candidates")
+    ap.add_argument("--window-days", type=int, default=0, help="ce / content / fin / status window of /candidates (Xano default when 0)")
+    ap.add_argument("--cooldown-days", type=int, default=0, help="cooldown of /candidates (Xano default when 0)")
     ap.add_argument("--dry-run", action="store_true", help="check only; nothing is sent to Xano")
     ap.add_argument("--out", help="write the per-company summary here (JSON)")
+    ap.add_argument("--budget-guard", action="store_true",
+                    help="start even when the key cannot pay for every company: stop taking new companies once the key's "
+                         "remaining budget falls under --reserve (the ones left stay untouched; run again to continue)")
+    ap.add_argument("--reserve", type=float, default=2.5, help="dollars kept back for the companies already running (budget guard)")
     ap.add_argument("--skip-preflight", action="store_true", help="do not check the OpenRouter budget before starting")
     args = ap.parse_args()
 
     token = job.get_token()
     items: List[Dict[str, Any]] = []
     if args.candidates:
-        items += pick_candidates(token, args.candidates, args.force)
+        windows: Dict[str, Any] = {}
+        if args.window_days:
+            windows.update({f"{k}_window_days": args.window_days for k in ("ce", "content", "fin", "status")})
+        if args.cooldown_days:
+            windows["cooldown_days"] = args.cooldown_days
+        items += pick_candidates(token, args.candidates, args.force, windows)
     known = {i["company_id"] for i in items}
     for cid in args.company_id:
         if cid not in known:
@@ -126,6 +167,9 @@ def main() -> int:
         need = COST_PER_COMPANY * len(items)
         if err:
             print(f"[batch] WARNING: {err}", flush=True)
+        elif remaining is not None and args.budget_guard and remaining >= args.reserve + 0.5:
+            print(f"[batch] OpenRouter budget left: ${remaining:.2f}; budget guard on: about "
+                  f"{int((remaining - args.reserve) / COST_PER_COMPANY)} of {len(items)} companies fit, then it stops cleanly", flush=True)
         elif remaining is not None and remaining < need:
             print(f"refusing: OpenRouter key has ${remaining:.2f} left, about ${need:.2f} needed for {len(items)} companies "
                   f"(--skip-preflight to ignore)")
@@ -141,9 +185,24 @@ def main() -> int:
     budget_before = openrouter_budget()[0]
     started = time.time()
     summary: List[Dict[str, Any]] = []
+    out_of_budget = threading.Event()
+    done_watching = threading.Event()
+
+    def watch_budget() -> None:
+        """Below the reserve no NEW company starts: a run that only means "the model was not reachable" is never written."""
+        while not done_watching.wait(45):
+            left, _ = openrouter_budget()
+            if left is not None and left < args.reserve and not out_of_budget.is_set():
+                out_of_budget.set()
+                print(f"[batch] BUDGET GUARD: ${left:.2f} left (reserve ${args.reserve:.2f}); no new companies will start", flush=True)
+
+    if args.budget_guard and not args.skip_preflight:
+        threading.Thread(target=watch_budget, daemon=True).start()
 
     def one(item: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
+        if out_of_budget.is_set():
+            return {"company_id": item["company_id"], "status": "skipped_budget", "error": None, "seconds": 0.0, "findings": {}, "run_id": None}
         try:
             res = job.run_one(token, item, args.trigger, batch_id, args.dry_run, args.max_events, args.max_findings, None, deps)
             kinds: Dict[str, int] = {}
@@ -163,14 +222,17 @@ def main() -> int:
             print(f"[batch] {len(summary)}/{len(items)} company {row['company_id']}: {row['status']} in {row['seconds']}s "
                   f"findings={row['findings']}" + (f" error={row['error']}" if row["error"] else ""), flush=True)
 
+    done_watching.set()
     wall = round(time.time() - started, 1)
     budget_after = openrouter_budget()[0]
     spent = round(budget_before - budget_after, 2) if budget_before is not None and budget_after is not None else None
-    secs = sorted(r["seconds"] for r in summary)
-    failed = [r for r in summary if r["status"] != "completed"]
-    report = {"companies": len(summary), "wall_seconds": wall, "median_seconds": secs[len(secs) // 2],
+    skipped = [r for r in summary if r["status"] == "skipped_budget"]
+    ran = [r for r in summary if r["status"] != "skipped_budget"]
+    secs = sorted(r["seconds"] for r in ran) or [0.0]
+    failed = [r for r in ran if r["status"] != "completed"]
+    report = {"companies": len(ran), "skipped_budget": len(skipped), "wall_seconds": wall, "median_seconds": secs[len(secs) // 2],
               "slowest_seconds": secs[-1], "failed": len(failed), "dry_run": args.dry_run, "limits": limits,
-              "openrouter_spent_usd": spent, "usd_per_company": round(spent / len(summary), 3) if spent is not None else None, "rows": summary}
+              "openrouter_spent_usd": spent, "usd_per_company": round(spent / len(ran), 3) if spent is not None and ran else None, "rows": summary}
     print("BATCH_RESULT" + json.dumps({k: v for k, v in report.items() if k != "rows"}), flush=True)
     if args.out:
         with open(args.out, "w") as fh:

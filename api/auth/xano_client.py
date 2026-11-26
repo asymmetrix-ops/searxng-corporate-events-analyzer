@@ -117,7 +117,9 @@ def request(method: str, url: str, **kwargs) -> requests.Response:
             resp = requests.request(method, target, headers={**extra, "Authorization": f"Bearer {_token(kind, force=bool(attempt))}"}, **kwargs)
             if resp.status_code != 401:
                 break
-        if kind == "service" and resp.status_code in (401, 403, 404) and i + 1 < len(attempts):
+        # 5xx too: a service copy that crashes ("500 ERROR_FATAL Invalid name: ...", found on svc/corporate_events_checker/candidates)
+        # must not stop a job that the original endpoint can serve
+        if kind == "service" and (resp.status_code in (401, 403, 404) or resp.status_code >= 500) and i + 1 < len(attempts):
             _legacy_only.add(_key(target))
             continue
         return resp

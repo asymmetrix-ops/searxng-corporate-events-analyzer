@@ -53,26 +53,37 @@ def _id_of(rec: dict) -> str:
     return json.dumps(rec, sort_keys=True, default=str)
 
 
-def _group(candidates: Iterable[Records]) -> Records:
-    """Merge candidate lists that share their keys (the same data repeated in the payload), de-duplicate, take the biggest."""
-    groups: Dict[Tuple[str, ...], Dict[str, dict]] = {}
-    for rows in candidates:
+class Grouper:
+    """Merge candidate lists that share their keys (the same data repeated in the payload), de-duplicate, keep the biggest.
+    Lists are merged as they arrive and then dropped: the same 11 000 records can sit in a page ten times over."""
+
+    def __init__(self) -> None:
+        self.groups: Dict[Tuple[str, ...], Dict[str, dict]] = {}
+
+    def add(self, rows: Records) -> None:
         if len(rows) < 2:
-            continue
+            return
         sig = tuple(sorted(set().union(*[set(r.keys()) for r in rows[:50]])))
-        # same shape = at least 80% of the keys in common with a known group
-        for known in list(groups):
-            common = len(set(known) & set(sig))
-            if common >= 0.8 * max(len(known), len(sig)):
+        for known in list(self.groups):  # same shape = at least 80% of the keys in common with a known group
+            if len(set(known) & set(sig)) >= 0.8 * max(len(known), len(sig)):
                 sig = known
                 break
-        bucket = groups.setdefault(sig, {})
+        bucket = self.groups.setdefault(sig, {})
         for r in rows:
             bucket.setdefault(_id_of(r), r)
-    if not groups:
-        return []
-    best = max(groups.values(), key=lambda b: (len(b), len(next(iter(b.values())))))
-    return list(best.values())
+
+    def best(self) -> Records:
+        if not self.groups:
+            return []
+        top = max(self.groups.values(), key=lambda b: (len(b), len(next(iter(b.values())))))
+        return list(top.values())
+
+
+def _group(candidates: Iterable[Records]) -> Records:
+    g = Grouper()
+    for rows in candidates:
+        g.add(rows)
+    return g.best()
 
 
 # ── tier: embedded JSON ────────────────────────────────────────────────────
@@ -80,10 +91,18 @@ def _group(candidates: Iterable[Records]) -> Records:
 _DEC = json.JSONDecoder()
 
 
-def _walk_lists(node: Any, found: List[Records]) -> None:
+BIG_LIST = 20  # a list this long is a table: its records' own sub-lists are columns, not tables
+
+
+def _walk_lists(node: Any, found) -> None:
+    """Every list of 2+ objects inside node goes to `found` (a list, or a Grouper)."""
+    add = found.add if isinstance(found, Grouper) else found.append
     if isinstance(node, list):
-        if len(node) >= 2 and all(isinstance(x, dict) for x in node):
-            found.append(node)
+        is_records = len(node) >= 2 and all(isinstance(x, dict) for x in node)
+        if is_records:
+            add(node)
+            if len(node) >= BIG_LIST:
+                return
         for x in node:
             _walk_lists(x, found)
     elif isinstance(node, dict):
@@ -91,9 +110,8 @@ def _walk_lists(node: Any, found: List[Records]) -> None:
             _walk_lists(v, found)
 
 
-def _arrays_in_text(text: str) -> List[Records]:
-    """Every JSON array of objects that appears in free text (e.g. React flight data)."""
-    found: List[Records] = []
+def _arrays_in_text(text: str, into: Grouper) -> None:
+    """Every JSON array of objects that appears in free text (e.g. React flight data), merged into `into` as found."""
     pos = 0
     while True:
         i = text.find('[{"', pos)
@@ -105,27 +123,55 @@ def _arrays_in_text(text: str) -> List[Records]:
             pos = i + 3
             continue
         pos = end
-        _walk_lists(val, found)
-    return found
+        _walk_lists(val, into)
+        del val
 
 
-def embedded_records(html: str) -> Records:
-    found: List[Records] = []
-    for m in re.finditer(r'<script[^>]*(?:id="__NEXT_DATA__"|type="application/(?:ld\+)?json")[^>]*>(.*?)</script>', html, flags=re.S):
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
+
+
+def _escape_non_ascii(chunk: str) -> str:
+    """Non-ASCII characters of a JSON text as \\uXXXX escapes (valid inside JSON strings, which is the only place they occur).
+    The text then stays one byte a character in memory: a 16M-character payload costs 16 MB, not 64."""
+    if chunk.isascii():
+        return chunk
+
+    def esc(m):
+        c = ord(m.group(0))
+        if c > 0xFFFF:
+            c -= 0x10000
+            return "\\u%04x\\u%04x" % (0xD800 + (c >> 10), 0xDC00 + (c & 0x3FF))
+        return "\\u%04x" % c
+
+    return _NON_ASCII.sub(esc, chunk)
+
+
+_NEXT_DATA = r'<script[^>]*(?:id="__NEXT_DATA__"|type="application/(?:ld\+)?json")[^>]*>(.*?)</script>'
+_FLIGHT = r'self\.__next_f\.push\(\[1,(".*?")\]\)</script>'
+
+
+def embedded_records(page) -> Records:
+    """Records inside the page's own scripts. `page` may be bytes: a big page is then never held as text
+    (non-ASCII text takes 4 bytes a character in Python), only the matched script bodies are decoded."""
+    pat = (lambda r: r.encode()) if isinstance(page, (bytes, bytearray)) else (lambda r: r)
+    g = Grouper()
+    for m in re.finditer(pat(_NEXT_DATA), page, flags=re.S):
         try:
-            _walk_lists(json.loads(m.group(1)), found)
+            _walk_lists(json.loads(m.group(1)), g)
         except ValueError:
             continue
-    chunks = re.findall(r'self\.__next_f\.push\(\[1,(".*?")\]\)</script>', html, flags=re.S)  # Next.js flight data
-    if chunks:
-        parts = []
-        for c in chunks:
-            try:
-                parts.append(json.loads(c))
-            except ValueError:
-                continue
-        found.extend(_arrays_in_text("".join(parts)))
-    return _group(found)
+    parts = []
+    for m in re.finditer(pat(_FLIGHT), page, flags=re.S):  # Next.js flight data
+        try:
+            parts.append(_escape_non_ascii(json.loads(m.group(1))))
+        except ValueError:
+            continue
+    page = None
+    if parts:
+        text = "".join(parts)
+        parts.clear()
+        _arrays_in_text(text, g)
+    return g.best()
 
 
 # ── tier: html table ───────────────────────────────────────────────────────
@@ -199,9 +245,11 @@ def file_records(content: bytes, url: str, content_type: str = "") -> Records:
 _COUNT = re.compile(r"(\d[\d\s,.  ]{0,12}\d|\d)\s*(?:matching|suppliers?|providers?|results?|records?|entries|rows|companies|vendors?|datasets?|total)\b", re.I)
 
 
-def expected_total(html: str) -> Optional[int]:
-    """The biggest "N suppliers / results / matching" figure in the page text ("11 484 PROVIDERS")."""
+def expected_total(html) -> Optional[int]:
+    """The biggest "N suppliers / results / matching" figure in the page text ("11 484 PROVIDERS"). Takes str or bytes."""
     from bs4 import BeautifulSoup
+    if isinstance(html, (bytes, bytearray)):  # drop the scripts on the bytes: only the small visible rest is decoded
+        html = re.sub(rb"<script.*?</script>|<style.*?</style>", b" ", html, flags=re.S).decode("utf-8", errors="replace")
     body = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S)  # the data blob is not page text
     text = BeautifulSoup(body[:3_000_000], "html.parser").get_text(" ", strip=True)
     nums = []
