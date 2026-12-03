@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse
 from api.competitors import xano
 
 from . import job_store, service
-from .schemas import GenerateRequest, JobResult, JobStatus
+from .schemas import GenerateRequest, JobResult, JobStatus, RefineRequest
+from . import refine
 
 router = APIRouter()
 
@@ -21,7 +22,7 @@ async def info() -> dict:
         "name": "Financial Metrics Generator",
         "description": "Estimates financial metrics for a company. Read-only: nothing is written to Xano.",
         "flow": {
-            "step_1": "POST /api/financial-metrics/generate — {company_id, financial_year?, overrides?} → job_id",
+            "step_1": "POST /api/financial-metrics/generate — {company_id, financial_year?, overrides?, context?} → job_id (POST /refine {company_id, result, message, history} for post-run chat)",
             "step_2": "GET /api/financial-metrics/jobs/{job_id} — poll until status is completed | blocked | failed",
             "step_3": "GET /api/financial-metrics/jobs/{job_id}/result — the generated JSON",
         },
@@ -53,9 +54,23 @@ async def generate(payload: GenerateRequest) -> Union[JobStatus, JSONResponse]:
     overrides = payload.overrides.dict(exclude_none=True) if payload.overrides else {}
     threading.Thread(
         target=service.run_job,
-        args=(job_id, payload.company_id, year, payload.financial_year is not None, overrides),
+        args=(job_id, payload.company_id, year, payload.financial_year is not None, overrides, payload.context or ""),
         daemon=True,
     ).start()
+    return JobStatus(job_id=job_id, status="queued", company_id=payload.company_id,
+                     financial_year=year, progress="Queued — starting shortly…")
+
+
+@router.post("/refine", response_model=JobStatus, status_code=202)
+async def refine_metrics(payload: RefineRequest) -> Union[JobStatus, JSONResponse]:
+    """Post-run chat: change only the affected metrics of a proposed result and say what changed and why."""
+    year = payload.result.get("financial_year") or service.current_year()
+    job_id = str(uuid.uuid4())
+    try:
+        job_store.create_job(job_id, payload.company_id, year)
+    except Exception as exc:
+        return JSONResponse({"error": f"Job store unavailable: {exc}"}, status_code=502)
+    threading.Thread(target=refine.run_refine_job, args=(job_id, payload.result, payload.message, payload.history), daemon=True).start()
     return JobStatus(job_id=job_id, status="queued", company_id=payload.company_id,
                      financial_year=year, progress="Queued — starting shortly…")
 

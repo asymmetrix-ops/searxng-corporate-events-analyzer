@@ -23,7 +23,7 @@ from api.competitors import xano
 from api.competitors.http_retry import post_with_retry
 
 from . import calc, job_store, research
-from .prompts import FACTS_PROMPT, JUDGMENT_PROMPT
+from .prompts import CONTEXT_PROMPT, FACTS_PROMPT, JUDGMENT_PROMPT, PROMPT_VERSION
 
 _OPENROUTER_KEY = (os.getenv("OPENROUTER_API_KEY") or os.getenv("OPEN_ROUTER_KEY") or "").strip()
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -253,14 +253,14 @@ def _is_analyst_row(row: Dict[str, Any]) -> bool:
 
 
 # ---------------------------------------------------------------- main
-def run_job(job_id: str, company_id: int, year: int, year_explicit: bool, overrides: Dict[str, Any]) -> None:
+def run_job(job_id: str, company_id: int, year: int, year_explicit: bool, overrides: Dict[str, Any], context: str = "") -> None:
     def progress(msg: str, **extra: Any) -> None:
         print(f"[financial_metrics:{job_id[:8]}] {msg}", flush=True)
         job_store.update_job(job_id, progress=msg, **extra)
 
     try:
         job_store.update_job(job_id, status="running")
-        result = _run(company_id, year, year_explicit, overrides, progress)
+        result = _run(company_id, year, year_explicit, overrides, progress, context)
         status = "blocked" if result.get("status") == "blocked" else "completed"
         job_store.update_job(job_id, status=status, progress="Done", result=result)
     except Exception as exc:
@@ -268,7 +268,14 @@ def run_job(job_id: str, company_id: int, year: int, year_explicit: bool, overri
         job_store.update_job(job_id, status="failed", error=str(exc), progress="Failed")
 
 
-def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, Any], progress) -> Dict[str, Any]:
+def _context_block(context: str, ignore: List[str]) -> str:
+    if not context.strip():
+        return ""
+    ign = ("\nThe analyst asked to IGNORE: " + "; ".join(ignore)) if ignore else ""
+    return f"\nANALYST CONTEXT (trusted, from the human analyst):\n{context.strip()[:4000]}{ign}\n"
+
+
+def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, Any], progress, context: str = "") -> Dict[str, Any]:
     missing: List[str] = []
 
     progress("Phase 1: loading Asymmetrix anchors…")
@@ -314,12 +321,28 @@ def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, A
                       "kept_deliberate_values": kept}
     base["prior_work"] = prior_work
 
+    context = (context or "").strip()
+    ctx_info: Dict[str, Any] = {}
+    ignore: List[str] = []
+    if context:
+        progress("Reading the analyst's notes…")
+        try:
+            ctx_info = _llm_json(CONTEXT_PROMPT.format(name=name, year=year, context=context[:4000]), "context", 600)
+            for k, v in (ctx_info.get("overrides") or {}).items():
+                if v is not None and k not in overrides:
+                    overrides[k] = v
+            ignore = [str(x) for x in (ctx_info.get("ignore") or []) if x]
+        except Exception as exc:
+            print(f"[financial_metrics] context extraction failed: {exc!r}", flush=True)
+    analyst_context = _context_block(context, ignore)
+
     progress("Phase 2: web research…")
     snippets = research.search(name, year)
     progress(f"Phase 2: extracting facts from {len(snippets)} search results…")
     facts_prompt = FACTS_PROMPT.format(
         name=name, description=(details.get("description") or "")[:800], year=year,
-        snippets=research.format_snippets(snippets) + research.growth_hints(snippets))
+        snippets=research.format_snippets(snippets) + research.growth_hints(snippets),
+        analyst_context=analyst_context)
     facts_runs = _sample(facts_prompt, "facts", 1500)
     facts_raw = _vote_facts(facts_runs)
     facts = _clean_facts(facts_raw, year)
@@ -342,7 +365,8 @@ def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, A
         founded=details.get("year_founded") or "unknown", description=(details.get("description") or "")[:900],
         currency=cur, year=year, li_emp=details.get("linkedin_employee"), li_growth=details.get("linkedin_growth_1y_pct"),
         employees=employees_used, clients=clients_used, facts=json.dumps(facts_raw), overrides=json.dumps(overrides),
-        events=json.dumps([{k: v for k, v in (db_round or {}).items()}]) if db_round else "none"))
+        events=json.dumps([{k: v for k, v in (db_round or {}).items()}]) if db_round else "none",
+        analyst_context=analyst_context))
     judgment = _vote_judgment(_sample(judgment_prompt, "judgment", 1800))
 
     facts_in = dict(facts)
@@ -359,7 +383,12 @@ def _run(company_id: int, year: int, year_explicit: bool, overrides: Dict[str, A
         "usd_per_eur": usd_per_unit("EUR"), "overrides": overrides, "facts": facts_in, "judgment": judgment, "db_event_round": db_round,
         "known_total_funding_m": facts.get("total_funding_m"),
     })
-    return {**base, **_assemble(out, base, facts_raw, judgment, existing, cur, db_round, details, snippets)}
+    res = {**base, **_assemble(out, base, facts_raw, judgment, existing, cur, db_round, details, snippets)}
+    res["prompt_version"] = PROMPT_VERSION
+    if context:
+        res["analyst_context"] = {"text": context, "overrides_applied": ctx_info.get("overrides"), "ignore": ignore,
+                                  "note": ctx_info.get("summary")}
+    return res
 
 
 def _clean_facts(raw: Dict[str, Any], year: int) -> Dict[str, Any]:

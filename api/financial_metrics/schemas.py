@@ -20,6 +20,14 @@ class GenerateRequest(BaseModel):
     company_id: int
     financial_year: Optional[int] = Field(None, description="Defaults to the current year")
     overrides: Optional[Overrides] = None
+    context: Optional[str] = Field(None, description="Analyst chat before the run: facts/instructions to take into account")
+
+
+class RefineRequest(BaseModel):
+    company_id: int
+    result: Dict[str, Any] = Field(..., description="The proposed-metrics result (one version) to refine")
+    message: str
+    history: List[Dict[str, Any]] = Field(default_factory=list, description="[{role, content}] chat so far")
 
 
 class JobStatus(BaseModel):

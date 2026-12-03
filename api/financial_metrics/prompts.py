@@ -1,13 +1,18 @@
-"""LLM prompts. Two calls: (1) extract disclosed facts from search snippets, (2) propose judgment inputs."""
+"""LLM prompts. Two calls: (1) extract disclosed facts from search snippets, (2) propose judgment inputs.
+V2 adds: analyst context (pre-run chat) injected into both, a context extractor, and a refine prompt (post-run chat)."""
+
+PROMPT_VERSION = "fin-metrics-v2.0"
+
 
 FACTS_PROMPT = """You extract DISCLOSED financial facts about a company from web search snippets.
 
 Company: {name}
 Known description: {description}
 Financial year of interest: FY{year}
-
+{analyst_context}
 Rules:
-- Use ONLY figures explicitly stated in the snippets below. Never infer, never use memory.
+- Use ONLY figures explicitly stated in the snippets below or in the ANALYST CONTEXT above. Never infer, never use memory.
+- ANALYST CONTEXT comes from a trusted human analyst (interview, news, deal documents). Treat a figure stated there as disclosed (url "analyst"), and honour any instruction in it to ignore certain years or figures.
 - If a figure is not stated, return null for it.
 - GMV, AUM, trading volume, cumulative funding and valuation of a different company are NOT revenue.
 - A growth statement like "revenue grew 6x" or "grew sixfold" -> ltm_growth_multiple = 6. "up 40%" -> 1.4.
@@ -48,6 +53,7 @@ Employees used: {employees}   Clients used (may be null): {clients}
 Disclosed facts (found on the web): {facts}
 Reviewer overrides: {overrides}
 Existing database events: {events}
+{analyst_context}
 
 Choose values with these house heuristics:
 - Revenue per FTE (run-rate, thousands of {currency}): young SME-weighted SaaS 80-100; mature enterprise software/data 170-230; services-heavy lower. Give [low, high].
@@ -75,4 +81,43 @@ Return ONLY JSON:
  "analyst_summary": "3-5 plain-English sentences for a non-technical manager: what the business is, which facts are best supported, which numbers are shakiest. Do NOT quote revenue, EV or valuation figures (the table shows them) and avoid jargon",
  "contradictions": ["any conflicts between DB data and the web facts"]
 }}
+"""
+
+
+CONTEXT_PROMPT = """An analyst gave notes before a financial-metrics run for {name} (FY{year}). Extract only HARD figures they state for this company and year, as overrides, and any instruction to ignore data.
+
+Notes (chronological):
+{context}
+
+Return ONLY JSON:
+{{
+ "overrides": {{"revenue_m": number or null, "ev_m": number or null, "employees": number or null, "clients": number or null,
+               "churn_pct": number or null, "ebitda_margin_pct": number or null, "currency": "ISO code or null"}},
+ "ignore": ["short description of anything to disregard, e.g. 2023 figures"],
+ "summary": "one short sentence describing what the analyst added, e.g. Revenue based on CEO interview, Oct 2026"
+}}
+Only set a value when the notes state it for FY{year} (revenue_m and ev_m in millions of the stated currency). Otherwise null.
+"""
+
+REFINE_PROMPT = """You help a research analyst correct estimated financial metrics for {name} (FY{year}, {currency}, amounts in millions unless stated).
+
+Current proposed metrics (key | label | value | source):
+{table}
+
+Derived metrics are recalculated automatically from the others (do NOT set them unless the analyst gives an explicit figure): subscription_revenue_m, grr_pct, revenue_expansion_pct, nrr_pct, ebitda_m, ebit_m, rule_of_40, revenue_per_client, revenue_per_employee, and either (new_client_growth_pct or revenue_growth_pct) and (ev_m or revenue_multiple).
+
+Conversation so far:
+{history}
+
+Analyst's new message:
+{message}
+
+Decide the MINIMUM set of metrics to change. Use only the keys listed above.
+- "changes": metrics to set to a specific new value (value null clears it). Give a short factual "reason" for each, quoting the analyst's input.
+- "recalculate": metric keys the analyst asked to recalculate without giving a figure.
+- If the request is ambiguous or contradicts itself, change nothing and ask in "reply".
+- If a stated figure is implausible, still apply it if the analyst clearly asked, but mention the concern in "reply".
+
+Return ONLY JSON:
+{{"reply": "1-3 plain sentences to the analyst", "changes": [{{"key": "...", "value": number or null, "reason": "..."}}], "recalculate": ["key"], "context_note": "short note on what basis the analyst added (or null)"}}
 """
