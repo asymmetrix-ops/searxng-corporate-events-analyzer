@@ -31,7 +31,7 @@ def _g(v: Dict[str, Optional[float]], k: str) -> float:
     return v.get(k) or 0.0
 
 
-def _formulas(result: Dict[str, Any], da: float) -> Dict[str, Any]:
+def _formulas(result: Dict[str, Any], da: float, growth_fixed: bool = False) -> Dict[str, Any]:
     f = {
         "subscription_revenue_m": lambda v: _g(v, "revenue_m") * _g(v, "subscription_pct") / 100,
         "grr_pct": lambda v: 100 - _g(v, "churn_pct"),
@@ -44,7 +44,7 @@ def _formulas(result: Dict[str, Any], da: float) -> Dict[str, Any]:
         "revenue_per_employee": lambda v: (_g(v, "revenue_m") * 1e6 / v["employees"]) if v.get("employees") else None,
     }
     growth = next((m for m in result.get("metrics", []) if m["key"] == "revenue_growth_pct"), None)
-    if growth and growth.get("source") == "found":
+    if growth_fixed or (growth and growth.get("source") == "found"):
         f["new_client_growth_pct"] = lambda v: _g(v, "revenue_growth_pct") - (_g(v, "nrr_pct") - 100)
     else:
         f["revenue_growth_pct"] = lambda v: (_g(v, "nrr_pct") - 100) + _g(v, "new_client_growth_pct")
@@ -59,7 +59,7 @@ def _recompute(result: Dict[str, Any], values: Dict[str, Optional[float]], fixed
     """Recalculate derived metrics from `values`, leaving metrics in `fixed` (analyst-set) untouched."""
     da = _num((result.get("working") or {}).get("da_pct_of_revenue"))
     da = 4.0 if da is None else da
-    formulas = _formulas(result, da)
+    formulas = _formulas(result, da, "revenue_growth_pct" in fixed)
     out = dict(values)
     for k in _DERIVED_ORDER:
         if k in fixed or k not in formulas:
@@ -108,7 +108,7 @@ def refine(result: Dict[str, Any], message: str, history: List[Dict[str, Any]]) 
     for k, _label in _METRIC_ORDER:
         if k not in by_key:
             continue
-        old, new = cur.get(k), _round(k, values.get(k))
+        old, new = _round(k, cur.get(k)), _round(k, values.get(k))
         is_direct = k in direct
         # Without any change, only report forced recalculations that actually moved
         if old is not None and new is not None and abs(old - new) < 1e-6 and not (is_direct and old != new):
